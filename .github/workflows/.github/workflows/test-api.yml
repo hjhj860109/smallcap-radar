@@ -1,0 +1,48 @@
+name: Alpaca API Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-api:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test market data connection
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+
+          key = os.environ.get("ALPACA_API_KEY")
+          secret = os.environ.get("ALPACA_SECRET_KEY")
+
+          if not key or not secret:
+              raise SystemExit("ERROR: Missing API credentials")
+
+          url = "https://data.alpaca.markets/v2/stocks/AAPL/bars/latest?feed=iex"
+
+          req = urllib.request.Request(url, headers={
+              "APCA-API-KEY-ID": key,
+              "APCA-API-SECRET-KEY": secret
+          })
+
+          with urllib.request.urlopen(req, timeout=30) as response:
+              data = json.load(response)
+
+          bar = data.get("bar")
+          if not bar:
+              raise SystemExit("ERROR: No market data")
+
+          print("API CONNECTION SUCCESS")
+          print("Symbol: AAPL")
+          print("Price:", bar["c"])
+          print("Volume:", bar["v"])
+          print("Timestamp:", bar["t"])
+          PY
