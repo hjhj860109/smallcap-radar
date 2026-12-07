@@ -403,7 +403,7 @@ def provider_review():
     key=os.getenv('SEC_API_KEY','').strip()
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
     result={'status':'KEY_MISSING','requests':0,'filings':[],'documents':[],'errors':[]}
-    budget=5
+    budget=8
     def request(url,payload=None):
         if result['requests']>=budget: raise RuntimeError('BUDGET_EXHAUSTED')
         result['requests']+=1
@@ -447,8 +447,10 @@ def provider_review():
                 urls=[('PRIMARY',f.get('linkToFilingDetails'))]
                 for d in f.get('documentFormatFiles') or []:
                     if re.match(r'EX-?(?:10|4)(?:\.|$)',str(d.get('type','')),re.I):
-                        urls.append(('EXHIBIT',d.get('documentUrl'))); break
+                        urls.append(('EXHIBIT',d.get('documentUrl')))
+                        if len(urls)>=3: break
                 for kind,url in urls:
+                    if result['requests']>=budget: break
                     if not valid(url): continue
                     doc={'ticker':f['ticker'],'kind':kind,'url':url,'filedAt':f.get('filedAt'),'status':'UNKNOWN'}
                     try:
@@ -457,6 +459,7 @@ def provider_review():
                         parser=Plain(); parser.feed(body); plain=re.sub(r'\s+',' ',' '.join(parser.parts))
                         for m in list(re.finditer(r'\b(floor price|conversion price|exercise price|purchase price)\b\s*(?:shall be|is|of|equal to|:)?\s*\$\s*([0-9]+(?:\.[0-9]+)?)',plain,re.I))[:12]:
                             doc['price_mentions'].append({'label':m[1],'usd':float(m[2]),'excerpt':plain[max(0,m.start()-80):m.end()+100]})
+                        doc['contract_clues']=contract_clues(plain)
                     except urllib.error.HTTPError as e:
                         doc['status']='HTTP_'+str(e.code)
                     except urllib.error.URLError as e:
@@ -469,7 +472,7 @@ def provider_review():
         except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
         except Exception as e: result['status']='ERROR_'+type(e).__name__
     data['provider_review']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-    lines=['\n## V9 외부 SEC 원문 및 계약 단서',f"상태: {result['status']} / 요청 시도 {result['requests']}/{budget} / 목록 일치 {len(result['filings'])}건",'최신 50건 표본, 최대 2개 공시 및 각 첨부 1건. 전체 탐색 아님.']
+    lines=['\n## V10 외부 SEC 원문 및 계약 단서',f"상태: {result['status']} / 요청 시도 {result['requests']}/{budget} / 목록 일치 {len(result['filings'])}건",'최신 50건 표본, 최대 2개 공시 및 각 첨부 최대 2건. 전체 탐색 아님.']
     for d in result['documents']:
         lines.append(f"### {d['ticker']} | {d['kind']} | {d['status']} | [원문]({d['url']})")
         for e in d.get('evidence',[]): lines.append(f"- {e['category']}: {e['excerpt']}")
@@ -483,7 +486,48 @@ def provider_review():
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
+def contract_clues(plain):
+    patterns={
+        '수정·종료·재개':r'\b(?:amendment|amended|terminated|suspended|reinstated|waiver)\b',
+        '할인·기준기간':r'\b(?:\d+(?:\.\d+)?\s*%\s*(?:of|discount)|(?:lowest|average)\s+(?:daily\s+)?(?:VWAP|closing price)|\d+\s+(?:trading|business)\s+days)\b',
+        '발행 선행조건':r'\b(?:conditions precedent|effective registration statement|exchange cap|beneficial ownership limitation|shareholder approval)\b',
+        '잔량·한도':r'\b(?:remaining|outstanding principal|aggregate purchase price|authorized shares|available under)\b',
+        '병합·상장유지':r'\b(?:reverse (?:stock |share )?(?:split|consolidation)|minimum bid price|compliance period|delisting)\b',
+        '현금·상승 유인':r'\b(?:going concern|cash runway|working capital deficit|cashless exercise|exercise price|minimum purchase price)\b',
+        '재판매·락업':r'\b(?:resale|lock.up|registration rights|selling stockholders)\b',
+    }
+    return {k:[plain[max(0,m.start()-100):m.end()+130] for m in list(re.finditer(v,plain,re.I))[:3]] for k,v in patterns.items()}
+
+def structural_report():
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    review=data.get('provider_review',{}); rows=data.get('market_results',[]); output=[]
+    lines=['\n## V10 구조·수급 교차검토','계약 문구 탐색 단계. 수정 계약 계보 및 실제 발행 가능 여부는 미확정.']
+    for ticker in dict.fromkeys(d['ticker'] for d in review.get('documents',[])):
+        docs=[d for d in review['documents'] if d['ticker']==ticker]; market=[r for r in rows if r['symbol']==ticker and r.get('status')=='OK']; market.sort(key=lambda r:r.get('asof',''),reverse=True)
+        r=market[0] if market else {}; price=r.get('price'); item={'ticker':ticker,'market':r,'documents':docs,'effective_contract':'UNVERIFIED','price_comparisons':[]}
+        lines.append(f'### {ticker} | 구조 검증 보류')
+        if price: lines.append(f"- IEX 관측가 ${price} / {r.get('asof')} / 수급점수 {r.get('score')}")
+        else: lines.append('- 수급 관측가 미확인')
+        for d in docs:
+            lines.append(f"- {d['kind']} / {d['status']} / [출처]({d['url']})")
+            for x in d.get('price_mentions',[]):
+                v=x['usd']; gap=round((v/price-1)*100,2) if price and price>0 else None
+                item['price_comparisons'].append({'label':x['label'],'usd':v,'gap_pct':gap,'source':d['url'],'effective':None})
+                lines.append(f"  - {x['label']} ${v} / 관측가 대비 {str(gap)+'%' if gap is not None else '미확인'} (단순 비교, 목표가 아님)")
+            for k,clues in d.get('contract_clues',{}).items():
+                if clues: lines.append(f'  - {k}: '+clues[0].replace('\n',' '))
+        lines.append('- 실제 발행 가능·잔량·변동 전환가·상장유지 기한·미사용 병합권: 확인 불가. 단서 부재는 계약 부재가 아님.')
+        output.append(item)
+    data['structural_review']=output; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines.append('중국계 독립 전수 탐색·시총·CTB·백테스트·자동 알림 미완성. 최대 8회 요청 시도, 과금 단위 별도.')
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
 if __name__=='__main__':
     main()
     report_v3()
     provider_review()
+    structural_report()
