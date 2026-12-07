@@ -339,6 +339,99 @@ def main():
     if not breakout:
         print("NO QUALIFIED SIGNALS")
 
+def scan_acceleration(symbol, session):
+    start = datetime.fromisoformat(
+        session
+    ).replace(tzinfo=ET, hour=4)
+
+    data = market_data("bars", {
+        "symbols": symbol,
+        "timeframe": "1Min",
+        "start": start.isoformat(),
+        "feed": FEED,
+        "limit": 10000
+    })
+
+    bars = (data.get("bars") or {}).get(
+        symbol, []
+    )
+
+    bars = sorted(
+        bars, key=lambda b: b["t"]
+    )
+
+    if len(bars) < 2:
+        return {"status": "INSUFFICIENT_DATA"}
+
+    end = parse_time(bars[-1]["t"])
+
+    def window(minutes, offset=0):
+        right = end - timedelta(minutes=offset)
+        left = right - timedelta(minutes=minutes)
+
+        return [
+            b for b in bars
+            if left < parse_time(b["t"]) <= right
+        ]
+
+    result = {
+        "symbol": symbol,
+        "feed": FEED,
+        "last_bar_time": end.isoformat()
+    }
+
+    for n in [1, 5, 15]:
+        recent = window(n)
+        previous = window(n, n)
+
+        current_volume = sum(
+            b["v"] for b in recent
+        )
+
+        previous_volume = sum(
+            b["v"] for b in previous
+        )
+
+        result[f"volume_{n}m"] = current_volume
+
+        result[f"acceleration_{n}m"] = (
+            round(
+                current_volume / previous_volume,
+                2
+            )
+            if previous_volume > 0
+            else None
+        )
+
+    recent = window(15)
+
+    if len(recent) < 2:
+        result["status"] = "INSUFFICIENT_DATA"
+        return result
+
+    change = (
+        recent[-1]["c"] / recent[0]["o"] - 1
+    ) * 100
+
+    result["price_change_15m"] = round(
+        change, 2
+    )
+
+    acceleration = result["acceleration_5m"]
+
+    if (
+        acceleration is not None
+        and acceleration >= 2
+        and abs(change) <= 3
+        and result["volume_5m"] >= 1000
+    ):
+        result["signal"] = "VOLUME_FIRST_WATCH"
+    else:
+        result["signal"] = "NO_ACCELERATION_SIGNAL"
+
+    return result
+
 
 if __name__ == "__main__":
     main()
+
