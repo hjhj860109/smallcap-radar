@@ -74,12 +74,19 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
     persistence=vol(w(5))>=vol(w(5,5))>=vol(w(5,10))>0
     recovery=bool(oldvwap and recent[0]['o']<oldvwap and price>=vwap)
     score=sum([20*(a5>=2),15*(a15>=1.5),15*(d5>=2),10*(abs(change)<=2),10*(spread<=3),10*row['low_defense'],5*row['compression'],5*persistence,5*(price>=vwap),5*recovery])
+    # Penalize weak cumulative volume; retain local acceleration as a separate signal.
+    if rvol is None: score=min(score,65)
+    elif rvol<0.5: score=min(score,55)
+    elif rvol<1: score=min(score,70)
+    if phase=='REGULAR' and stop-end<=timedelta(minutes=15): score=max(0,score-10)
     first=a5>=2 and abs(change)<=3 and vol(w(5))>=1000 and abs(row['change_pct'])<=10
-    quiet=first and score>=70 and spread<=3 and row['low_defense'] and cash(w(5))>=2000 and abs(row['change_pct'])<=10
+    quiet=first and rvol is not None and rvol>=1 and score>=70 and spread<=3 and row['low_defense'] and cash(w(5))>=2000 and abs(row['change_pct'])<=10
     earlier=cut(day,start,end-timedelta(minutes=30)); peak=max((x['h'] for x in earlier),default=0)
     reignition=bool(peak>=previous_close*1.15 and price<=peak*.97 and price>=vwap and a5>=2 and row['low_defense'])
     row.update(score=score,volume_persistence=persistence,vwap_recovery=recovery,volume_first=first,quiet_accumulation=quiet,reignition_watch=reignition,closing_window=phase=='REGULAR' and stop-end<=timedelta(minutes=15))
     return row
+
+SCAN_UNIVERSE=[]
 
 def main():
     now=datetime.now(ET).replace(second=0,microsecond=0)
@@ -89,6 +96,7 @@ def main():
     day=cal[-1]['date']; prev=cal[-2]['date']; print('TARGET SESSION:',day,'PREVIOUS:',prev,'FEED:',FEED)
     assets=paper('assets',status='active',asset_class='us_equity')
     symbols=[a['symbol'] for a in assets if a['exchange'] in ('NASDAQ','NYSE') and a.get('tradable') and not re.search(r'\b(warrants?|units?|preferred|rights?|etf|etn)\b',a['name'],re.I)]
+    SCAN_UNIVERSE.extend(symbols)
     candidates={}; print('FILTERED STOCKS:',len(symbols))
     for batch in batches(symbols,100):
         for s,x in api('snapshots',symbols=','.join(batch),feed=FEED).items():
@@ -227,7 +235,7 @@ def event_leads(sec, today):
 
 def report_v3():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V3',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V4',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
     rows=data['market_results']; selected=data['structure_candidates']
     for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
         lines.extend(['## '+label]); seen=set()
@@ -262,6 +270,62 @@ def report_v3():
         with open(summary,'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
+# V4: independent recent SEC filing leads and conservative ranking.
+from collections import defaultdict
+
+def reverse_sec(universe):
+    mapping={x['ticker']:int(x['cik_str']) for x in public('https://www.sec.gov/files/company_tickers.json').values() if x['ticker'] in universe}
+    bycik=defaultdict(list)
+    for s,c in mapping.items(): bycik[c].append(s)
+    leads=[]; errors=[]; today=datetime.now(ET).date()
+    for offset in range(10):
+        d=today-timedelta(days=offset)
+        if d.weekday()>=5: continue
+        url=f'https://www.sec.gov/Archives/edgar/daily-index/{d.year}/QTR{(d.month-1)//3+1}/master.{d:%Y%m%d}.idx'
+        try: raw=public(url,False)
+        except Exception as e: errors.append({'url':url,'error':str(e)}); continue
+        for line in raw.splitlines():
+            parts=line.split('|')
+            if len(parts)!=5 or not parts[0].isdigit(): continue
+            cik,name,form,day,path=parts
+            if int(cik) not in bycik or form not in ('8-K','6-K','RW','PRE 14A','DEF 14A','S-1','F-1','S-3','F-3','424B3','424B5'): continue
+            for s in bycik[int(cik)]: leads.append({'symbol':s,'cik':int(cik),'form':form,'date':day,'url':'https://www.sec.gov/Archives/'+path})
+    return leads,errors,mapping
+
+def v4_report():
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    lines=['\n## V4 독립 SEC 선행 탐색','수급 순위와 무관한 최근 공시 탐색. 공시 자체는 상승 명분 확정이 아님.']
+    try:
+        leads,errors,mapping=reverse_sec(set(SCAN_UNIVERSE))
+        data['reverse_sec']={'filings':leads,'errors':errors}
+        lines.append(f'공시 단서 {len(leads)}건 / 인덱스 조회 오류 {len(errors)}건')
+        seen=set(); reviewed=[]
+        for x in sorted(leads,key=lambda x:(x['date'],x['form']=='RW'),reverse=True):
+            if x['symbol'] in seen: continue
+            seen.add(x['symbol'])
+            try: sec=sec_screen(x['symbol'],x['cik'],datetime.now(ET).date().isoformat())
+            except Exception as e: sec={'status':'UNAVAILABLE','reason':str(e)}
+            reviewed.append({'filing':x,'sec':sec,'event_leads':event_leads(sec,datetime.now(ET).date())})
+            cats=sorted({e['category'] for e in sec.get('evidence',[])})
+            lines.append(f"- {x['symbol']} | {x['date']} {x['form']} | {', '.join(cats) or '근거 미확인'} | [공시]({x['url']})")
+            for e in sec.get('evidence',[]):
+                if e['category'] in ('FLOOR_RESET','LISTING','CASH','RW','CAPITAL_EVENT'):
+                    lines.append(f"  - {e['category']}: {e['excerpt']} ({e['url']})")
+                    break
+            if len(reviewed)>=10: break
+        data['reverse_sec']['reviewed']=reviewed
+        lines.append('정밀 검토는 최신순 최대 10종목. 전체 계약 효력·발행 가능량·가격은 미확정.')
+    except Exception as e: lines.append('SEC 독립 탐색 불가: '+str(e))
+    lines.append('## 기록 및 검증 상태')
+    lines.append('이번 실행 결과 JSON 저장. 실행 간 보존은 워크플로 artifact 설정 필요. 중국계 전수 탐색·시총·CTB·백테스트·자동 알림 미완성.')
+    p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
 if __name__=='__main__':
     main()
     report_v3()
+    v4_report()
