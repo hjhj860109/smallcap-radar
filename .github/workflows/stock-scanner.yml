@@ -1,31 +1,44 @@
 name: Stock Scanner Test
-
-on: [workflow_dispatch]
-
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 14,18,22 * * 1-5'
+concurrency:
+  group: smallcap-radar
+  cancel-in-progress: false
 permissions:
   contents: read
-
 jobs:
   scan-stocks:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/cache/restore@v4
+        with:
+          path: radar_history.json
+          key: radar-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: radar-history-
       - name: Scan Stocks
         env:
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           SEC_API_KEY: ${{ secrets.SEC_API_KEY }}
+          SEC_REQUEST_BUDGET: '3'
         run: python3 stock_scanner.py
-
-      - name: Save radar reports
+      - uses: actions/cache/save@v4
+        if: success()
+        with:
+          path: radar_history.json
+          key: radar-history-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: radar-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             radar_report.json
             radar_report_ko.md
+            radar_history.json
           retention-days: 90
           if-no-files-found: warn
