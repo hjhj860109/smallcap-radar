@@ -3,7 +3,7 @@ import json
 import re
 import urllib.request
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from statistics import mean
 from zoneinfo import ZoneInfo
 
@@ -75,9 +75,120 @@ def latest_session():
     )
 
     if len(sessions) < 2:
-        raise RuntimeError("Calendar data unavailable")
+        raise RuntimeError("Calendar unavailable")
 
     return sessions[-1], sessions[-2]
+
+
+def scan_acceleration(symbol, session):
+    start = datetime.fromisoformat(
+        session
+    ).replace(tzinfo=ET, hour=4)
+
+    end = min(
+        start.replace(hour=20),
+        datetime.now(ET)
+    )
+
+    data = market_data("bars", {
+        "symbols": symbol,
+        "timeframe": "1Min",
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "feed": FEED,
+        "limit": 10000
+    })
+
+    bars = (data.get("bars") or {}).get(
+        symbol, []
+    )
+
+    bars = sorted(
+        [
+            b for b in bars
+            if parse_time(b["t"])
+            + timedelta(minutes=1) <= end
+        ],
+        key=lambda b: b["t"]
+    )
+
+    if len(bars) < 2:
+        return {
+            "symbol": symbol,
+            "status": "INSUFFICIENT_DATA"
+        }
+
+    last_bar = parse_time(bars[-1]["t"])
+
+    def window(minutes, offset=0):
+        right = last_bar - timedelta(minutes=offset)
+        left = right - timedelta(minutes=minutes)
+
+        return [
+            b for b in bars
+            if left < parse_time(b["t"]) <= right
+        ]
+
+    result = {
+        "symbol": symbol,
+        "feed": FEED,
+        "session_date": session,
+        "last_bar_time": last_bar.isoformat(),
+        "status": "OK"
+    }
+
+    for n in [1, 5, 15]:
+        recent = window(n)
+        previous = window(n, n)
+
+        current_volume = sum(
+            b["v"] for b in recent
+        )
+
+        previous_volume = sum(
+            b["v"] for b in previous
+        )
+
+        result[f"volume_{n}m"] = current_volume
+        result[f"previous_volume_{n}m"] = previous_volume
+        result[f"bars_{n}m"] = len(recent)
+
+        result[f"acceleration_{n}m"] = (
+            round(
+                current_volume / previous_volume,
+                2
+            )
+            if previous_volume > 0
+            else None
+        )
+
+    recent = window(15)
+
+    if len(recent) < 2:
+        result["status"] = "INSUFFICIENT_DATA"
+        return result
+
+    change = (
+        recent[-1]["c"] / recent[0]["o"] - 1
+    ) * 100
+
+    result["price_change_15m"] = round(
+        change, 2
+    )
+
+    acceleration = result["acceleration_5m"]
+
+    if (
+        acceleration is not None
+        and acceleration >= 2
+        and abs(change) <= 3
+        and result["volume_5m"] >= 1000
+    ):
+        result["signal"] = "VOLUME_FIRST_WATCH"
+    else:
+        result["signal"] = "NO_ACCELERATION_SIGNAL"
+
+    return result
 
 
 def main():
@@ -339,99 +450,41 @@ def main():
     if not breakout:
         print("NO QUALIFIED SIGNALS")
 
-def scan_acceleration(symbol, session):
-    start = datetime.fromisoformat(
-        session
-    ).replace(tzinfo=ET, hour=4)
+    print("=== VOLUME ACCELERATION WATCH ===")
 
-    data = market_data("bars", {
-        "symbols": symbol,
-        "timeframe": "1Min",
-        "start": start.isoformat(),
-        "feed": FEED,
-        "limit": 10000
-    })
+    volume_first = []
 
-    bars = (data.get("bars") or {}).get(
-        symbol, []
-    )
-
-    bars = sorted(
-        bars, key=lambda b: b["t"]
-    )
-
-    if len(bars) < 2:
-        return {"status": "INSUFFICIENT_DATA"}
-
-    end = parse_time(bars[-1]["t"])
-
-    def window(minutes, offset=0):
-        right = end - timedelta(minutes=offset)
-        left = right - timedelta(minutes=minutes)
-
-        return [
-            b for b in bars
-            if left < parse_time(b["t"]) <= right
-        ]
-
-    result = {
-        "symbol": symbol,
-        "feed": FEED,
-        "last_bar_time": end.isoformat()
-    }
-
-    for n in [1, 5, 15]:
-        recent = window(n)
-        previous = window(n, n)
-
-        current_volume = sum(
-            b["v"] for b in recent
-        )
-
-        previous_volume = sum(
-            b["v"] for b in previous
-        )
-
-        result[f"volume_{n}m"] = current_volume
-
-        result[f"acceleration_{n}m"] = (
-            round(
-                current_volume / previous_volume,
-                2
+    for row in breakout:
+        try:
+            result = scan_acceleration(
+                row["symbol"], session
             )
-            if previous_volume > 0
-            else None
-        )
 
-    recent = window(15)
+            result["price"] = row["price"]
+            result["rvol"] = row["rvol"]
+            result["vwap"] = row["vwap"]
 
-    if len(recent) < 2:
-        result["status"] = "INSUFFICIENT_DATA"
-        return result
+            print(json.dumps(result))
 
-    change = (
-        recent[-1]["c"] / recent[0]["o"] - 1
-    ) * 100
+            if result.get("signal") == "VOLUME_FIRST_WATCH":
+                volume_first.append(result)
 
-    result["price_change_15m"] = round(
-        change, 2
-    )
+        except Exception as error:
+            print(json.dumps({
+                "symbol": row["symbol"],
+                "status": "ERROR",
+                "reason": str(error)
+            }))
 
-    acceleration = result["acceleration_5m"]
+    print("=== VOLUME FIRST CANDIDATES ===")
+    print("VOLUME FIRST COUNT:", len(volume_first))
 
-    if (
-        acceleration is not None
-        and acceleration >= 2
-        and abs(change) <= 3
-        and result["volume_5m"] >= 1000
-    ):
-        result["signal"] = "VOLUME_FIRST_WATCH"
-    else:
-        result["signal"] = "NO_ACCELERATION_SIGNAL"
+    for row in volume_first:
+        print(json.dumps(row))
 
-    return result
+    if not volume_first:
+        print("NO VOLUME FIRST SIGNALS")
 
 
 if __name__ == "__main__":
     main()
-
