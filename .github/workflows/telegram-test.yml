@@ -4,17 +4,13 @@ name: Telegram Test
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
   test-telegram:
     runs-on: ubuntu-latest
     steps:
-      - name: Test Telegram
+      - name: Find Telegram Chat ID
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 - <<'PY'
           import os
@@ -22,42 +18,33 @@ jobs:
           import urllib.request
           import urllib.error
 
-          token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-          chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+          token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 
-          if not token:
-              raise SystemExit("BOT_TOKEN missing")
-
-          if not chat_id:
-              raise SystemExit("CHAT_ID missing")
-
-          def call(method, payload):
-              url = f"https://api.telegram.org/bot{token}/{method}"
-              req = urllib.request.Request(
-                  url,
-                  data=json.dumps(payload).encode(),
-                  headers={"Content-Type": "application/json"}
-              )
+          def call(method):
               try:
-                  with urllib.request.urlopen(req, timeout=30) as res:
-                      result = json.load(res)
-                      if not result.get("ok"):
-                          raise SystemExit("Telegram API rejected request")
-                      print(method + ": SUCCESS")
+                  url = f"https://api.telegram.org/bot{token}/{method}"
+                  with urllib.request.urlopen(url, timeout=30) as res:
+                      return json.load(res)["result"]
               except urllib.error.HTTPError as e:
-                  print(f"{method}: HTTP {e.code}")
-                  try:
-                      detail = json.loads(e.read()).get("description", "")
-                      print(detail.replace(token, "[MASKED]").replace(chat_id, "[MASKED]"))
-                  except Exception:
-                      pass
-                  raise SystemExit(1)
+                  raise SystemExit(f"{method}: HTTP {e.code}") from None
               except Exception:
-                  raise SystemExit("Network or request error") from None
+                  raise SystemExit("Telegram request failed") from None
 
-          call("getMe", {})
-          call("sendMessage", {
-              "chat_id": chat_id,
-              "text": "✅ 미국 소형주 포착기 텔레그램 연결 성공!"
-          })
+          bot = call("getMe")
+          print("BOT USERNAME:", bot["username"])
+
+          updates = call("getUpdates")
+          found = set()
+
+          for update in updates:
+              msg = update.get("message", {})
+              chat = msg.get("chat", {})
+              if chat.get("type") == "private":
+                  found.add(chat["id"])
+
+          for chat_id in found:
+              print("CHAT ID:", chat_id)
+
+          if not found:
+              print("No private messages found. Send /start to the bot.")
           PY
