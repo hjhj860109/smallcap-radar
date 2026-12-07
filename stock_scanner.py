@@ -254,7 +254,7 @@ def event_leads(sec, today):
 
 def report_v3():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V5',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V6',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
     rows=data['market_results']; selected=data['structure_candidates']
     for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
         lines.extend(['## '+label]); seen=set()
@@ -352,6 +352,37 @@ def v4_report():
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
+
+def provider_test():
+    # One request only; never print credentials or response error bodies.
+    key=os.getenv('SEC_API_KEY','').strip()
+    result={'status':'KEY_MISSING','requests':0,'filings':[]}
+    if key:
+        payload={'query':{'query_string':{'query':'formType:"8-K" OR formType:"6-K" OR formType:"RW"'}},'from':'0','size':'20','sort':[{'filedAt':{'order':'desc'}}]}
+        req=urllib.request.Request('https://api.sec-api.io',data=json.dumps(payload).encode(),headers={'Authorization':key,'Content-Type':'application/json'},method='POST')
+        result['requests']=1
+        try:
+            with urllib.request.urlopen(req,timeout=30) as response:
+                obj=json.load(response)
+            if not isinstance(obj.get('filings'),list): raise ValueError('unexpected response')
+            universe=set(SCAN_UNIVERSE)
+            result['status']='OK'
+            result['returned']=len(obj['filings'])
+            for f in obj['filings']:
+                if f.get('ticker') in universe:
+                    result['filings'].append({k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo')})
+        except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
+        except Exception as e: result['status']='ERROR_'+type(e).__name__
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8')); data['sec_provider_test']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines=['\n## V6 외부 SEC API 연결 테스트',f"상태: {result['status']} / 요청: {result['requests']}회 / 전체 반환: {result.get('returned','미확인')} / 탐색 대상 일치: {len(result['filings'])}",'최신 공시 20건 표본만 조회. 계약 원문 및 전체 탐색 미검증.']
+    for f in result['filings']:
+        lines.append(f"- {f['ticker']} | {f['formType']} | {f['filedAt']} | {f['linkToFilingDetails']}")
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
 if __name__=='__main__':
     try:
         public('https://data.sec.gov/submissions/CIK0000320193.json')
@@ -360,3 +391,4 @@ if __name__=='__main__':
     main()
     report_v3()
     v4_report()
+    provider_test()
