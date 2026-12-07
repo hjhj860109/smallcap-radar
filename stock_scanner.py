@@ -52,11 +52,12 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
     recent=w(15); prior=w(15,15)
     if len(recent)<3 or len(prior)<3: return dict(row,status='INSUFFICIENT_BARS')
     baseline=[]
-    for c in calendar[:-1][-20:]:
+    for c in calendar[:-1][::-1]:
         a,b=phases(c)[phase]
         if a+elapsed>b: continue
         hist=cut(c['date'],a,a+elapsed)
         if hist: baseline.append(vol(hist))
+        if len(baseline)==20: break
     rvol=ratio(vol(cur),mean(baseline)) if len(baseline)==20 else None
     price=recent[-1]['c']; change=(price/recent[0]['o']-1)*100
     low=min(x['l'] for x in recent); high=max(x['h'] for x in recent)
@@ -83,7 +84,7 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
 def main():
     now=datetime.now(ET).replace(second=0,microsecond=0)
     cal=paper('calendar',start=(now.date()-timedelta(days=60)).isoformat(),end=now.date().isoformat())
-    cal=sorted([c for c in cal if at(c['date'],'04:00')<now],key=lambda c:c['date'])[-21:]
+    cal=sorted([c for c in cal if at(c['date'],'04:00')<now],key=lambda c:c['date'])[-26:]
     if len(cal)<21: raise RuntimeError('Insufficient calendar')
     day=cal[-1]['date']; prev=cal[-2]['date']; print('TARGET SESSION:',day,'PREVIOUS:',prev,'FEED:',FEED)
     assets=paper('assets',status='active',asset_class='us_equity')
@@ -126,4 +127,83 @@ def main():
         print('=== '+label+' TOP 10 ==='); print(label+' COUNT:',len(found))
         for r in found[:10]: emit(r)
     if not results: print('NO VALID MINUTE ANALYSIS')
+    enrich(results,day)
+
+# Public-source screening; matches are evidence leads, not legal conclusions.
+from html.parser import HTMLParser
+from datetime import date
+SEC_AGENT=os.getenv('SEC_USER_AGENT','')
+PATTERNS={
+ 'ATM':r'at.the.market|sales agreement', 'SEPA_ELOC':r'standby equity purchase|equity line of credit|equity purchase agreement',
+ 'CONVERTIBLE':r'convertible (?:note|debenture|preferred|debt)', 'WARRANT':r'warrants?',
+ 'FLOOR_RESET':r'floor price|reset price|repricing|conversion price|exercise price',
+ 'LISTING':r'minimum bid price|delisting|listing compliance|deficiency notice',
+ 'SPLIT':r'reverse (?:stock |share )?(?:split|consolidation)', 'CASH':r'going concern|liquidity shortfall|working capital deficit',
+ 'RESALE':r'resale|selling stockholders|selling shareholders', 'RW':r'withdrawal of registration|withdraw the registration',
+ 'INSIDER':r'beneficial ownership|insider purchase', 'EVENT':r'clinical trial|FDA|PDUFA|merger agreement|definitive agreement|annual meeting|special meeting|earnings release',
+ 'CAPITAL_EVENT':r'redemption|repayment|termination of|lock.up|registration rights'}
+class Plain(HTMLParser):
+    def __init__(self): super().__init__(); self.parts=[]
+    def handle_data(self,d): self.parts.append(d)
+def public(url,as_json=True):
+    if not SEC_AGENT or '@' not in SEC_AGENT: raise RuntimeError('SEC_USER_AGENT contact email required')
+    time.sleep(.15)
+    req=urllib.request.Request(url,headers={'User-Agent':SEC_AGENT,'Accept-Encoding':'identity'})
+    with urllib.request.urlopen(req,timeout=25) as r:
+        data=r.read(8_000_000)
+    return json.loads(data) if as_json else data.decode('utf-8','replace')
+def evidence(body,url):
+    p=Plain(); p.feed(body); txt=re.sub(r'\s+',' ',' '.join(p.parts)); out=[]
+    for key,pattern in PATTERNS.items():
+        for m in list(re.finditer(pattern,txt,re.I))[:2]:
+            out.append({'category':key,'excerpt':txt[max(0,m.start()-110):m.end()+180],'url':url})
+    return out
+
+def sec_screen(symbol,cik,asof):
+    result={'symbol':symbol,'cik':cik,'status':'REVIEW_REQUIRED','evidence':[], 'filings':[], 'errors':[], 'current_issuance_capacity':'UNKNOWN','contract_price':'UNKNOWN','listing_deadline':'UNKNOWN','unused_split_authority':'UNKNOWN','short_interest_ctb':'UNKNOWN','event_dates':'UNKNOWN'}
+    if not cik: return dict(result,status='CIK_UNAVAILABLE')
+    sub=public(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')
+    result['country_hint']=sub.get('addresses',{}).get('business',{}).get('stateOrCountryDescription')
+    f=sub['filings']['recent']; cutoff=(date.fromisoformat(asof)-timedelta(days=120)).isoformat()
+    forms={'8-K','6-K','10-Q','10-K','20-F','S-1','S-3','F-1','F-3','424B3','424B5','425','RW','4','144','DEF 14A','PRE 14A','DEFM14A','SC 13D','SC 13G','EFFECT'}
+    indices=[i for i,form in enumerate(f['form']) if cutoff<=f['filingDate'][i]<=asof and (form in forms or form.removesuffix('/A') in forms)][:8]
+    for i in indices:
+        base=f'https://www.sec.gov/Archives/edgar/data/{int(cik)}/{f["accessionNumber"][i].replace("-","")}/'
+        url=base+f['primaryDocument'][i]; result['filings'].append({'form':f['form'][i],'date':f['filingDate'][i],'url':url})
+        try:
+            result['evidence']+=evidence(public(url,False),url)
+            if f['form'][i] in ('8-K','6-K','S-1','F-1','S-3','F-3'):
+                index=public(base+'index.json')
+                names=[x['name'] for x in index['directory']['item'] if re.search(r'(?:ex|exhibit)[-_]?10',x['name'],re.I) and x['name'].endswith(('.htm','.html'))][:3]
+                for name in names: result['evidence']+=evidence(public(base+name,False),base+name)
+        except Exception as e: result['errors'].append(str(e))
+    result['coverage']='Recent 120 days, up to 8 filings and 3 named EX10 exhibits per selected filing; not exhaustive'
+    return result
+
+def news_screen(symbol):
+    try:
+        data=get('https://data.alpaca.markets/v1beta1/news?'+urllib.parse.urlencode({'symbols':symbol,'limit':10,'sort':'desc'}))
+        return {'status':'HEADLINES_ONLY','items':[{'headline':n.get('headline'),'date':n.get('created_at'),'url':n.get('url')} for n in data.get('news',[])]}
+    except Exception as e: return {'status':'UNAVAILABLE','reason':str(e)}
+
+def enrich(results,asof):
+    # Deduplicate by symbol and keep initial candidates separate from re-ignition.
+    selected={}
+    for r in sorted(results,key=lambda x:(bool(x.get('quiet_accumulation')),bool(x.get('volume_first')),x.get('score',0)),reverse=True):
+        if (r.get('quiet_accumulation') or r.get('volume_first') or r.get('reignition_watch')) and r['symbol'] not in selected: selected[r['symbol']]=r
+    chosen=list(selected.values())[:10]
+    mapping={}; error=None
+    try: mapping={x['ticker']:x['cik_str'] for x in public('https://www.sec.gov/files/company_tickers.json').values()}
+    except Exception as e: error=str(e)
+    output=[]
+    for r in chosen:
+        s=r['symbol']
+        try: sec=sec_screen(s,mapping.get(s),asof) if not error else {'status':'UNAVAILABLE','reason':error}
+        except Exception as e: sec={'status':'UNAVAILABLE','reason':str(e)}
+        item={'market':r,'sec':sec,'news':news_screen(s),'final_status':'MANUAL_VERIFICATION_REQUIRED'}
+        output.append(item)
+        print('=== STRUCTURE REVIEW',s,'==='); emit(item)
+    with open('radar_report.json','w',encoding='utf-8') as f: json.dump({'session':asof,'market_results':results,'structure_candidates':output},f,ensure_ascii=False,indent=2)
+    print('STRUCTURE REVIEW COUNT:',len(output))
+
 if __name__=='__main__': main()
