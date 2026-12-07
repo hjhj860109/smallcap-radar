@@ -398,12 +398,88 @@ def provider_test():
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
+# V8: bounded provider document retrieval and evidence extraction.
+def provider_review():
+    key=os.getenv('SEC_API_KEY','').strip()
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    result={'status':'KEY_MISSING','requests':0,'filings':[],'documents':[],'errors':[]}
+    budget=5
+    def request(url,payload=None):
+        if result['requests']>=budget: raise RuntimeError('BUDGET_EXHAUSTED')
+        result['requests']+=1
+        req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers={'Authorization':key,'Content-Type':'application/json','Accept-Encoding':'identity'})
+        with urllib.request.urlopen(req,timeout=35) as response:
+            if payload is not None: return decode_provider_response(response)
+            import gzip,zlib
+            raw=response.read(8_000_001)
+            if len(raw)>8_000_000: raise ValueError('document too large')
+            enc=response.headers.get('Content-Encoding','').lower()
+            if enc=='gzip' or raw.startswith(b'\x1f\x8b'): raw=gzip.decompress(raw)
+            elif enc=='deflate': raw=zlib.decompress(raw)
+            elif enc not in ('','identity'): raise ValueError('unsupported encoding')
+            return raw.decode('utf-8-sig')
+    def valid(url):
+        u=urllib.parse.urlsplit(url or '')
+        return u.scheme=='https' and u.hostname=='www.sec.gov' and u.path.lower().startswith('/archives/edgar/data/') and not u.username and not u.password
+    def fetch_doc(url):
+        # Provider render endpoint; SEC origin URL is evidence, not a direct fetch.
+        return request('https://render.sec-api.io?'+urllib.parse.urlencode({'url':url,'token':key}))
+    if key:
+        try:
+            forms=['8-K','6-K','RW','S-1','F-1','S-3','F-3','424B3','424B5','PRE 14A','DEF 14A']
+            q=' OR '.join('formType:"'+f+'"' for f in forms)
+            obj=request('https://api.sec-api.io',{'query':{'query_string':{'query':q}},'from':'0','size':'50','sort':[{'filedAt':{'order':'desc'}}]})
+            if not isinstance(obj.get('filings'),list): raise ValueError('unexpected response')
+            universe=set(SCAN_UNIVERSE); rows=data['market_results']; bysymbol={}
+            for r in sorted(rows,key=lambda r:r.get('score',0),reverse=True): bysymbol.setdefault(r['symbol'],r)
+            filings=[f for f in obj['filings'] if f.get('ticker') in universe]
+            result['returned']=len(obj['filings']); result['filings']=[{k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo')} for f in filings]
+            # Reserve one independent filing and one market-overlap filing where possible.
+            independent=[f for f in filings if f['ticker'] not in bysymbol]; overlap=[f for f in filings if f['ticker'] in bysymbol]
+            selected=[]
+            for group in (independent,overlap,filings):
+                for f in group:
+                    if f.get('accessionNo') not in {x.get('accessionNo') for x in selected}: selected.append(f); break
+                if len(selected)>=2: break
+            for f in selected:
+                urls=[('PRIMARY',f.get('linkToFilingDetails'))]
+                for d in f.get('documentFormatFiles') or []:
+                    if re.match(r'EX-?(?:10|4)(?:\.|$)',str(d.get('type','')),re.I):
+                        urls.append(('EXHIBIT',d.get('documentUrl'))); break
+                for kind,url in urls:
+                    if not valid(url): continue
+                    doc={'ticker':f['ticker'],'kind':kind,'url':url,'filedAt':f.get('filedAt'),'status':'UNKNOWN'}
+                    try:
+                        body=fetch_doc(url); ev=evidence(body,url)
+                        doc.update(status='TEXT_RECEIVED' if len(body)>100 else 'SHORT_RESPONSE',evidence=ev,events=event_leads({'evidence':ev},datetime.now(ET).date()),price_mentions=[])
+                        parser=Plain(); parser.feed(body); plain=re.sub(r'\s+',' ',' '.join(parser.parts))
+                        for m in list(re.finditer(r'\b(floor price|conversion price|exercise price|purchase price)\b\s*(?:shall be|is|of|equal to|:)?\s*\$\s*([0-9]+(?:\.[0-9]+)?)',plain,re.I))[:12]:
+                            doc['price_mentions'].append({'label':m[1],'usd':float(m[2]),'excerpt':plain[max(0,m.start()-80):m.end()+100]})
+                    except urllib.error.HTTPError as e:
+                        doc['status']='HTTP_'+str(e.code)
+                    except Exception as e: doc['status']='ERROR_'+type(e).__name__
+                    result['documents'].append(doc)
+                    if doc['status'] in ('HTTP_401','HTTP_403','HTTP_429','HTTP_402'): break
+                if result['documents'] and result['documents'][-1]['status'] in ('HTTP_401','HTTP_403','HTTP_429','HTTP_402'): break
+            result['status']='QUERY_OK'
+        except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
+        except Exception as e: result['status']='ERROR_'+type(e).__name__
+    data['provider_review']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines=['\n## V8 외부 SEC 원문 및 계약 단서',f"상태: {result['status']} / 요청 시도 {result['requests']}/{budget} / 목록 일치 {len(result['filings'])}건",'최신 50건 표본, 최대 2개 공시 및 각 첨부 1건. 전체 탐색 아님.']
+    for d in result['documents']:
+        lines.append(f"### {d['ticker']} | {d['kind']} | {d['status']} | [원문]({d['url']})")
+        for e in d.get('evidence',[]): lines.append(f"- {e['category']}: {e['excerpt']}")
+        for x in d.get('price_mentions',[]): lines.append(f"- 계약 가격 문구: {x['label']} ${x['usd']} (현재 효력 미확인)")
+        for x in d.get('events',[]): lines.append(f"- {x['window']} {x['date']} (날짜 단서, 일정 미확정)")
+        lines.append('실제 발행 가능 여부·잔량·변동 전환가·상승 필요성: 확인 불가, 계약 계보 검증 필요.')
+    lines.append('중국계 독립 전수 탐색·시총·CTB·백테스트·자동 알림 미완성. 요청 횟수는 제공사 과금 단위와 다를 수 있음.')
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
 if __name__=='__main__':
-    try:
-        public('https://data.sec.gov/submissions/CIK0000320193.json')
-    except Exception as e:
-        print('SEC DATA ENDPOINT CHECK:',str(e))
     main()
     report_v3()
-    v4_report()
-    provider_test()
+    provider_review()
