@@ -153,13 +153,32 @@ PATTERNS={
 class Plain(HTMLParser):
     def __init__(self): super().__init__(); self.parts=[]
     def handle_data(self,d): self.parts.append(d)
+SEC_BLOCKED=set()
+SEC_ACCESS=[]
+SEC_CACHE={}
 def public(url,as_json=True):
     if not SEC_AGENT or '@' not in SEC_AGENT: raise RuntimeError('SEC_USER_AGENT contact email required')
-    time.sleep(.15)
-    req=urllib.request.Request(url,headers={'User-Agent':SEC_AGENT,'Accept-Encoding':'identity'})
-    with urllib.request.urlopen(req,timeout=25) as r:
-        data=r.read(8_000_000)
-    return json.loads(data) if as_json else data.decode('utf-8','replace')
+    host=urllib.parse.urlsplit(url).hostname
+    key=(url,as_json)
+    if key in SEC_CACHE: return SEC_CACHE[key]
+    if host in SEC_BLOCKED: raise RuntimeError(f'{host}: access suspended for this run after HTTP 403/429')
+    time.sleep(.25)
+    req=urllib.request.Request(url,headers={'User-Agent':SEC_AGENT,'Accept-Encoding':'identity','Accept':'application/json' if as_json else '*/*'})
+    try:
+        with urllib.request.urlopen(req,timeout=25) as r:
+            data=r.read(8_000_001)
+        if len(data)>8_000_000: raise RuntimeError('SEC response exceeds configured size limit')
+        value=json.loads(data) if as_json else data.decode('utf-8','replace')
+        SEC_CACHE[key]=value
+        SEC_ACCESS.append({'url':url,'status':'OK'})
+        return value
+    except urllib.error.HTTPError as e:
+        SEC_ACCESS.append({'url':url,'status':str(e.code)})
+        if e.code in (403,429): SEC_BLOCKED.add(host)
+        raise
+    except Exception as e:
+        SEC_ACCESS.append({'url':url,'status':'ERROR','reason':str(e)})
+        raise
 def evidence(body,url):
     p=Plain(); p.feed(body); txt=re.sub(r'\s+',' ',' '.join(p.parts)); out=[]
     for key,pattern in PATTERNS.items():
@@ -235,7 +254,7 @@ def event_leads(sec, today):
 
 def report_v3():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V4',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V5',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
     rows=data['market_results']; selected=data['structure_candidates']
     for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
         lines.extend(['## '+label]); seen=set()
@@ -294,10 +313,10 @@ def reverse_sec(universe):
 
 def v4_report():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    lines=['\n## V4 독립 SEC 선행 탐색','수급 순위와 무관한 최근 공시 탐색. 공시 자체는 상승 명분 확정이 아님.']
+    lines=['\n## V5 독립 SEC 선행 탐색','수급 순위와 무관한 최근 공시 탐색. 공시 자체는 상승 명분 확정이 아님.']
     try:
         leads,errors,mapping=reverse_sec(set(SCAN_UNIVERSE))
-        data['reverse_sec']={'filings':leads,'errors':errors}
+        data['reverse_sec']={'filings':leads,'errors':errors,'status':'PARTIAL_OR_UNAVAILABLE' if errors else 'INDEX_SCREEN_COMPLETE'}
         lines.append(f'공시 단서 {len(leads)}건 / 인덱스 조회 오류 {len(errors)}건')
         seen=set(); reviewed=[]
         for x in sorted(leads,key=lambda x:(x['date'],x['form']=='RW'),reverse=True):
@@ -315,9 +334,17 @@ def v4_report():
             if len(reviewed)>=10: break
         data['reverse_sec']['reviewed']=reviewed
         lines.append('정밀 검토는 최신순 최대 10종목. 전체 계약 효력·발행 가능량·가격은 미확정.')
-    except Exception as e: lines.append('SEC 독립 탐색 불가: '+str(e))
+    except Exception as e:
+        data['reverse_sec']={'status':'UNAVAILABLE','reason':str(e)}
+        lines.append('SEC 독립 탐색 불가: '+str(e))
+    data['sec_access']=SEC_ACCESS
+    lines.append('## SEC 접속 진단')
+    for host in ('www.sec.gov','data.sec.gov'):
+        checks=[x for x in SEC_ACCESS if urllib.parse.urlsplit(x['url']).hostname==host]
+        lines.append(f'- {host}: '+(', '.join(sorted({x['status'] for x in checks})) if checks else '미조회'))
+    lines.append('403/429 발생 호스트는 이번 실행에서 추가 요청 중단. 접근 불가는 공시 부재가 아님.')
     lines.append('## 기록 및 검증 상태')
-    lines.append('이번 실행 결과 JSON 저장. 실행 간 보존은 워크플로 artifact 설정 필요. 중국계 전수 탐색·시총·CTB·백테스트·자동 알림 미완성.')
+    lines.append('이번 실행 결과 JSON 저장. 워크플로 artifact 업로드 성공 시 90일 보존. 중국계 전수 탐색·시총·CTB·백테스트·자동 알림 미완성.')
     p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
     report='\n'.join(lines)+'\n'
     with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
@@ -326,6 +353,10 @@ def v4_report():
     print(report)
 
 if __name__=='__main__':
+    try:
+        public('https://data.sec.gov/submissions/CIK0000320193.json')
+    except Exception as e:
+        print('SEC DATA ENDPOINT CHECK:',str(e))
     main()
     report_v3()
     v4_report()
