@@ -79,8 +79,8 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
     elif rvol<0.5: score=min(score,55)
     elif rvol<1: score=min(score,70)
     if phase=='REGULAR' and stop-end<=timedelta(minutes=15): score=max(0,score-10)
-    first=a5>=2 and abs(change)<=3 and vol(w(5))>=1000 and abs(row['change_pct'])<=10
-    quiet=first and rvol is not None and rvol>=1 and score>=70 and spread<=3 and row['low_defense'] and cash(w(5))>=2000 and abs(row['change_pct'])<=10
+    first=a5>=2 and rvol is not None and rvol>=3 and abs(change)<=3 and vol(w(5))>=1000 and abs(row['change_pct'])<=10
+    quiet=first and rvol is not None and rvol>=3 and score>=70 and spread<=3 and row['low_defense'] and cash(w(5))>=2000 and abs(row['change_pct'])<=10
     earlier=cut(day,start,end-timedelta(minutes=30)); peak=max((x['h'] for x in earlier),default=0)
     reignition=bool(peak>=previous_close*1.15 and price<=peak*.97 and price>=vwap and a5>=2 and row['low_defense'])
     row.update(score=score,volume_persistence=persistence,vwap_recovery=recovery,volume_first=first,quiet_accumulation=quiet,reignition_watch=reignition,closing_window=phase=='REGULAR' and stop-end<=timedelta(minutes=15))
@@ -254,7 +254,7 @@ def event_leads(sec, today):
 
 def report_v3():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V6',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V11',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
     rows=data['market_results']; selected=data['structure_candidates']
     for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
         lines.extend(['## '+label]); seen=set()
@@ -403,7 +403,7 @@ def provider_review():
     key=os.getenv('SEC_API_KEY','').strip()
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
     result={'status':'KEY_MISSING','requests':0,'filings':[],'documents':[],'errors':[]}
-    budget=8
+    budget=max(1,min(8,int(os.getenv('SEC_REQUEST_BUDGET','8'))))
     def request(url,payload=None):
         if result['requests']>=budget: raise RuntimeError('BUDGET_EXHAUSTED')
         result['requests']+=1
@@ -445,8 +445,8 @@ def provider_review():
                 if len(selected)>=2: break
             for f in selected:
                 urls=[('PRIMARY',f.get('linkToFilingDetails'))]
-                for d in f.get('documentFormatFiles') or []:
-                    if re.match(r'EX-?(?:10|4)(?:\.|$)',str(d.get('type','')),re.I):
+                for d in (f.get('documentFormatFiles') or []) + (f.get('dataFiles') or []):
+                    if re.match(r'EX-?(?:10|4|99)(?:\.|$)',str(d.get('type','')),re.I):
                         urls.append(('EXHIBIT',d.get('documentUrl')))
                         if len(urls)>=3: break
                 for kind,url in urls:
@@ -488,7 +488,7 @@ def provider_review():
 
 def contract_clues(plain):
     patterns={
-        '수정·종료·재개':r'\b(?:amendment|amended|terminated|suspended|reinstated|waiver)\b',
+        '수정·종료·재개':r'\b(?:amendment to|amended and restated|terminated|suspended|reinstated|waiver of)\b.{0,100}\b(?:agreement|note|warrant|facility|purchase|offering)\b|\b(?:agreement|note|warrant|facility)\b.{0,80}\b(?:was amended|was terminated|was suspended|was reinstated)\b',
         '할인·기준기간':r'\b(?:\d+(?:\.\d+)?\s*%\s*(?:of|discount)|(?:lowest|average)\s+(?:daily\s+)?(?:VWAP|closing price)|\d+\s+(?:trading|business)\s+days)\b',
         '발행 선행조건':r'\b(?:conditions precedent|effective registration statement|exchange cap|beneficial ownership limitation|shareholder approval)\b',
         '잔량·한도':r'\b(?:remaining|outstanding principal|aggregate purchase price|authorized shares|available under)\b',
@@ -526,8 +526,45 @@ def structural_report():
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
+def operational_report():
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    rows=data.get('market_results',[]); day=data['session']
+    history=Path('radar_history.json'); old=json.loads(history.read_text()) if history.exists() else []
+    if not isinstance(old,list): raise ValueError('invalid history')
+    seen={(r['symbol'],r['phase'],r['asof']) for r in old}
+    for r in rows:
+        if any(r.get(k) for k in ('volume_first','quiet_accumulation','reignition_watch')):
+            k=(r['symbol'],r['phase'],r['asof'])
+            if k not in seen:
+                old.append({k:r.get(k) for k in ('symbol','phase','asof','price','score','volume_first','quiet_accumulation','reignition_watch')}); seen.add(k if isinstance(k,tuple) else (r['symbol'],r['phase'],r['asof']))
+    # Forward outcomes: session-close returns, not executable trade returns.
+    pending=[r for r in old if r['asof'][:10]<day and not all(str(n) in r.get('outcomes',{}) for n in (1,3,5))]
+    if pending:
+        start=min(r['asof'][:10] for r in pending)
+        try:
+            cal=paper('calendar',start=start,end=day)
+            days=sorted(c['date'] for c in cal if at(c['date'],c['close'])<=datetime.now(ET))
+            for batch in batches(sorted({r['symbol'] for r in pending}),50):
+                hist=bars(batch,timeframe='1Day',start=at(start,'00:00').isoformat(),adjustment='raw')
+                for r in pending:
+                    if r['symbol'] not in batch: continue
+                    future=[d for d in days if d>r['asof'][:10]]
+                    closes={dt(b['t']).date().isoformat():b['c'] for b in hist.get(r['symbol'],[])}
+                    for n in (1,3,5):
+                        if len(future)>=n and future[n-1] in closes and r.get('price'):
+                            r.setdefault('outcomes',{})[str(n)]={'date':future[n-1],'raw_return_pct':round((closes[future[n-1]]/r['price']-1)*100,2),'split_verified':False}
+        except Exception as e: print('OUTCOME ERROR',type(e).__name__)
+    history.write_text(json.dumps(old,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines=['\n## V11 운영 및 검증','급등 전 후보: 동일시간 RVOL 3 이상 필수. IEX 관측치 기준.','계약 수정 탐색: 일반 법률 문구 제외 강화. 계약 효력은 별도 검증 필요.',f'누적 신호 {len(old)}건 / 후속 종가 관측 {sum(bool(r.get("outcomes")) for r in old)}건','후속 수익률은 병합 미검증 원시 종가 비교이며 실현 수익률 아님.','중국계 전수 분류·시총·CTB·공매도·정밀 계약 산식: 데이터 또는 검증 미확보.']
+    data['history_count']=len(old); p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+
 if __name__=='__main__':
     main()
     report_v3()
     provider_review()
     structural_report()
+    operational_report()
