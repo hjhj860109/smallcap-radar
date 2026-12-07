@@ -74,7 +74,7 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
     persistence=vol(w(5))>=vol(w(5,5))>=vol(w(5,10))>0
     recovery=bool(oldvwap and recent[0]['o']<oldvwap and price>=vwap)
     score=sum([20*(a5>=2),15*(a15>=1.5),15*(d5>=2),10*(abs(change)<=2),10*(spread<=3),10*row['low_defense'],5*row['compression'],5*persistence,5*(price>=vwap),5*recovery])
-    first=a5>=2 and abs(change)<=3 and vol(w(5))>=1000
+    first=a5>=2 and abs(change)<=3 and vol(w(5))>=1000 and abs(row['change_pct'])<=10
     quiet=first and score>=70 and spread<=3 and row['low_defense'] and cash(w(5))>=2000 and abs(row['change_pct'])<=10
     earlier=cut(day,start,end-timedelta(minutes=30)); peak=max((x['h'] for x in earlier),default=0)
     reignition=bool(peak>=previous_close*1.15 and price<=peak*.97 and price>=vwap and a5>=2 and row['low_defense'])
@@ -84,7 +84,7 @@ def evaluate(s, raw, calendar, phase, end, previous_close, daily_rvol):
 def main():
     now=datetime.now(ET).replace(second=0,microsecond=0)
     cal=paper('calendar',start=(now.date()-timedelta(days=60)).isoformat(),end=now.date().isoformat())
-    cal=sorted([c for c in cal if at(c['date'],'04:00')<now],key=lambda c:c['date'])[-26:]
+    cal=sorted([c for c in cal if at(c['date'],'04:00')<now],key=lambda c:c['date'])[-35:]
     if len(cal)<21: raise RuntimeError('Insufficient calendar')
     day=cal[-1]['date']; prev=cal[-2]['date']; print('TARGET SESSION:',day,'PREVIOUS:',prev,'FEED:',FEED)
     assets=paper('assets',status='active',asset_class='us_equity')
@@ -120,7 +120,7 @@ def main():
                 except Exception as e: row={'symbol':s,'phase':phase,'status':'ERROR','reason':str(e)}
                 if row['status']=='OK': results.append(row)
                 else: skipped+=1
-                emit(row)
+                if row['status']=='ERROR': emit(row)
     print('MINUTE SCAN SKIPPED:',skipped,'FETCH ERROR SYMBOLS:',errors,'VALID SESSION RESULTS:',len(results))
     for key,label in [('volume_first','VOLUME FIRST'),('quiet_accumulation','QUIET ACCUMULATION'),('reignition_watch','REIGNITION')]:
         found=sorted([r for r in results if r[key]],key=lambda r:r['score'],reverse=True)
@@ -206,4 +206,62 @@ def enrich(results,asof):
     with open('radar_report.json','w',encoding='utf-8') as f: json.dump({'session':asof,'market_results':results,'structure_candidates':output},f,ensure_ascii=False,indent=2)
     print('STRUCTURE REVIEW COUNT:',len(output))
 
-if __name__=='__main__': main()
+
+
+
+# V3: evidence-first Korean report, independent geographic hints and event leads.
+from pathlib import Path
+
+def event_leads(sec, today):
+    out=[]
+    for e in sec.get('evidence',[]):
+        if e['category'] not in ('EVENT','LISTING','SPLIT','CAPITAL_EVENT'): continue
+        for m in re.finditer(r'\b(?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2},? \d{4}\b',e['excerpt'],re.I):
+            try: d=datetime.strptime(m.group().replace(',',''),'%B %d %Y').date()
+            except ValueError: continue
+            delta=(d-today).days
+            if 0<=delta<=30:
+                item={'date':str(d),'days':delta,'window':'D+7' if delta<=7 else 'D+30','status':'DATE_MENTION_ONLY','source':e['url'],'excerpt':e['excerpt']}
+                if item not in out: out.append(item)
+    return out
+
+def report_v3():
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V3',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    rows=data['market_results']; selected=data['structure_candidates']
+    for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
+        lines.extend(['## '+label]); seen=set()
+        for r in sorted(rows,key=lambda x:x['score'],reverse=True):
+            if not r.get(key) or r['symbol'] in seen: continue
+            seen.add(r['symbol']); lines.append(f"- {r['symbol']} | {r['phase']} | ${r['price']} | {r['change_pct']}% | 점수 {r['score']} | 동일시간 RVOL {r.get('same_time_rvol') if r.get('same_time_rvol') is not None else '확인 불가'} | VWAP ${r['session_vwap']} | {r['asof']}")
+            if len(seen)==10: break
+        if not seen: lines.append('유효 분석 결과 내 해당 후보 없음' if rows else '분석 불가')
+    lines.append('## SEC 및 뉴스 검토')
+    for item in selected:
+        r=item['market']; sec=item['sec']; news=item['news']; ev=event_leads(sec,today); item['event_date_leads']=ev
+        lines.append(f"### {r['symbol']} — {r['phase']} / {r['score']}점")
+        lines.append(f"SEC 상태: {sec.get('status')} / 공시 {len(sec.get('filings',[]))}건 / 오류 {len(sec.get('errors',[]))}건")
+        if sec.get('reason'): lines.append(str(sec['reason']))
+        for key in PATTERNS:
+            matches=[e for e in sec.get('evidence',[]) if e['category']==key]
+            lines.append(f"- {key}: {'관련 문구 있음 (효력 미검증)' if matches else '확인 불가'}")
+            if matches: lines.append(f"  - {matches[0]['excerpt']} ({matches[0]['url']})")
+        lines.append('실제 발행 가능 여부·잔여 한도·전환가·병합권·상장기한: 확인 불가 (계약 검증 필요)')
+        for e in ev: lines.append(f"- {e['window']} {e['date']} 날짜 언급 (일정 미확정): {e['source']}")
+        if not ev: lines.append('D+7/D+30: 확인된 일정 없음이 아니라 확인 불가')
+        for n in news.get('items',[])[:3]: lines.append(f"- 뉴스: {n['date']} {n['headline']} {n['url']}")
+        if not news.get('items'): lines.append('뉴스: '+str(news.get('status'))+' / 수집 범위 내 결과 없음 또는 접근 불가')
+    lines.append('## 중국계 후보 단서 (독립 전수 탐색 아님)')
+    china=[i['market']['symbol'] for i in selected if re.search(r'china|hong kong|taiwan|macau',str(i['sec'].get('country_hint','')),re.I)]
+    lines.append(', '.join(china) if china else '선정 후보에서 주소 단서 미확인')
+    lines.append('주소는 기업 실질 소재지 또는 중국계 여부의 확정 근거가 아님.')
+    lines.append('공매도·CTB·시총·정밀 계약 계산·백테스트: 미구현 또는 데이터 미확보.')
+    report='\n'.join(lines)+'\n'; Path('radar_report_ko.md').write_text(report,encoding='utf-8'); p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    summary=os.getenv('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary,'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
+if __name__=='__main__':
+    main()
+    report_v3()
