@@ -1,0 +1,63 @@
+
+name: Telegram Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-telegram:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.error
+
+          token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+          chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+          if not token:
+              raise SystemExit("BOT_TOKEN missing")
+
+          if not chat_id:
+              raise SystemExit("CHAT_ID missing")
+
+          def call(method, payload):
+              url = f"https://api.telegram.org/bot{token}/{method}"
+              req = urllib.request.Request(
+                  url,
+                  data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"}
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      result = json.load(res)
+                      if not result.get("ok"):
+                          raise SystemExit("Telegram API rejected request")
+                      print(method + ": SUCCESS")
+              except urllib.error.HTTPError as e:
+                  print(f"{method}: HTTP {e.code}")
+                  try:
+                      detail = json.loads(e.read()).get("description", "")
+                      print(detail.replace(token, "[MASKED]").replace(chat_id, "[MASKED]"))
+                  except Exception:
+                      pass
+                  raise SystemExit(1)
+              except Exception:
+                  raise SystemExit("Network or request error") from None
+
+          call("getMe", {})
+          call("sendMessage", {
+              "chat_id": chat_id,
+              "text": "✅ 미국 소형주 포착기 텔레그램 연결 성공!"
+          })
+          PY
