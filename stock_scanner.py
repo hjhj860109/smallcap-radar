@@ -385,7 +385,7 @@ def provider_test():
             result['returned']=len(obj['filings'])
             for f in obj['filings']:
                 if f.get('ticker') in universe:
-                    result['filings'].append({k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo')})
+                    result['filings'].append({k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo','cik','companyName','country','stateOfIncorporation')})
         except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
         except Exception as e: result['status']='ERROR_'+type(e).__name__
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8')); data['sec_provider_test']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -435,7 +435,7 @@ def provider_review():
             universe=set(SCAN_UNIVERSE); rows=data['market_results']; bysymbol={}
             for r in sorted(rows,key=lambda r:r.get('score',0),reverse=True): bysymbol.setdefault(r['symbol'],r)
             filings=[f for f in obj['filings'] if f.get('ticker') in universe]
-            result['returned']=len(obj['filings']); result['filings']=[{k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo')} for f in filings]
+            result['returned']=len(obj['filings']); result['filings']=[{k:f.get(k) for k in ('ticker','formType','filedAt','linkToFilingDetails','accessionNo','cik','companyName','country','stateOfIncorporation')} for f in filings]
             # Reserve one independent filing and one market-overlap filing where possible.
             independent=[f for f in filings if f['ticker'] not in bysymbol]; overlap=[f for f in filings if f['ticker'] in bysymbol]
             selected=[]
@@ -512,14 +512,14 @@ def structural_report():
             lines.append(f"- {d['kind']} / {d['status']} / [출처]({d['url']})")
             for x in d.get('price_mentions',[]):
                 v=x['usd']; gap=round((v/price-1)*100,2) if price and price>0 else None
-                item['price_comparisons'].append({'label':x['label'],'usd':v,'gap_pct':gap,'source':d['url'],'effective':None})
+                item['price_comparisons'].append({'label':x['label'],'usd':v,'gap_pct':gap,'source':d['url'],'effective':None,'excerpt':x.get('excerpt')})
                 lines.append(f"  - {x['label']} ${v} / 관측가 대비 {str(gap)+'%' if gap is not None else '미확인'} (단순 비교, 목표가 아님)")
             for k,clues in d.get('contract_clues',{}).items():
                 if clues: lines.append(f'  - {k}: '+clues[0].replace('\n',' '))
         lines.append('- 실제 발행 가능·잔량·변동 전환가·상장유지 기한·미사용 병합권: 확인 불가. 단서 부재는 계약 부재가 아님.')
         output.append(item)
     data['structural_review']=output; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-    lines.append('중국계 독립 전수 탐색·시총·CTB·백테스트·자동 알림 미완성. 최대 8회 요청 시도, 과금 단위 별도.')
+    lines.append('중국계 독립 전수 탐색·시총·CTB·백테스트·자동 알림 미완성. 실제 요청 제한은 환경 설정 기준, 과금 단위 별도.')
     report='\n'.join(lines)+'\n'
     with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
     if os.getenv('GITHUB_STEP_SUMMARY'):
@@ -536,7 +536,7 @@ def operational_report():
         if any(r.get(k) for k in ('volume_first','quiet_accumulation','reignition_watch')):
             k=(r['symbol'],r['phase'],r['asof'])
             if k not in seen:
-                old.append({k:r.get(k) for k in ('symbol','phase','asof','price','score','volume_first','quiet_accumulation','reignition_watch')}); seen.add(k if isinstance(k,tuple) else (r['symbol'],r['phase'],r['asof']))
+                old.append({k:r.get(k) for k in ('symbol','phase','asof','price','score','volume_first','quiet_accumulation','reignition_watch')}); seen.add(k)
     # Forward outcomes: session-close returns, not executable trade returns.
     pending=[r for r in old if r['asof'][:10]<day and not all(str(n) in r.get('outcomes',{}) for n in (1,3,5))]
     if pending:
@@ -562,9 +562,62 @@ def operational_report():
     if os.getenv('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
 
+
+def scenario_price(reference, multiplier, floor=None, cap=None):
+    # Only for a verified simple clamp formula; not a universal contract rule.
+    if reference <= 0 or not 0 < multiplier <= 1 or (floor is not None and floor <= 0) or (cap is not None and cap <= 0) or (floor is not None and cap is not None and floor > cap):
+        raise ValueError('invalid scenario inputs')
+    value=reference*multiplier
+    if floor is not None: value=max(value,floor)
+    if cap is not None: value=min(value,cap)
+    return round(value,8)
+
+def integrated_report():
+    p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
+    rows=data.get('market_results',[]); provider=data.get('provider_review',{}); structures={x['ticker']:x for x in data.get('structural_review',[])}
+    filings={}
+    for f in provider.get('filings',[]): filings.setdefault(f['ticker'],[]).append(f)
+    selected={}
+    for r in sorted(rows,key=lambda x:(x.get('asof',''),x.get('score',0)),reverse=True):
+        if r.get('status')=='OK': selected.setdefault(r['symbol'],r)
+    out=[]
+    for ticker in sorted(set(selected)|set(filings)):
+        r=selected.get(ticker,{}); st=structures.get(ticker,{})
+        docs=[d for d in st.get('documents',[]) if d.get('status')=='TEXT_RECEIVED']
+        clues=sorted({k for d in docs for k,v in d.get('contract_clues',{}).items() if v})
+        signal=bool(r.get('volume_first') or r.get('quiet_accumulation')) and (r.get('same_time_rvol') or 0)>=3 and -10<=r.get('change_pct',999)<=10
+        if signal: category='수급 선행 관찰'
+        elif r.get('reignition_watch'): category='재급등 관찰'
+        elif ticker in filings: category='공시 선행 관찰'
+        else: continue
+        out.append({'ticker':ticker,'category':category,'market':r,'filings':filings.get(ticker,[]),'clues':clues,'documents_received':len(docs),'exhibits_received':sum(d.get('kind')=='EXHIBIT' for d in docs),'price_comparisons':st.get('price_comparisons',[]),'effective_contract':'UNKNOWN','issuance_capacity':'UNKNOWN','listing_deadline':'UNKNOWN','market_cap':'UNKNOWN','short_interest':'UNKNOWN','ctb':'UNKNOWN','final_status':'보류'})
+    out.sort(key=lambda x:(x['category']=='수급 선행 관찰',bool(x['documents_received']),x['market'].get('score',0)),reverse=True)
+    # Geographic clues are independent of the market ranking, but only within available filing sample.
+    china=[]
+    for ticker,fs in filings.items():
+        for f in fs:
+            location=str(f.get('country') or '')+' '+str(f.get('stateOfIncorporation') or '')
+            if re.search(r'\b(?:China|Hong Kong|Macau|Macao|PRC)\b',location,re.I):
+                china.append({'ticker':ticker,'location_hint':location.strip(),'source':f.get('linkToFilingDetails'),'status':'주소/설립지 단서, 실질 중국계 미확정'}); break
+    data['v12']={'candidates':out,'china_sample':china,'coverage':'latest filing sample only','verified_entry_count':0}
+    p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines=['\n## V12 통합 관찰 순위','수급 점수는 상승 확률이 아님. 계약 효력 미검증으로 진입 최적 확정 0건.']
+    for x in out[:10]:
+        r=x['market']; lines.append(f"- {x['ticker']} | {x['category']} | 관측가 {r.get('price','미확인')} | RVOL {r.get('same_time_rvol','미확인')} | 수급점수 {r.get('score','미확인')} | 원문 {x['documents_received']} / 첨부 {x['exhibits_received']} | 보류")
+        if x['clues']: lines.append('  - 계약 단서: '+', '.join(x['clues']))
+    lines.extend(['### 독립 공시 표본 내 중국계 단서',f'단서 {len(china)}건 / 전체 중국계 전수 분류 아님.'])
+    for x in china[:10]: lines.append(f"- {x['ticker']} | {x['location_hint']} | {x['status']}")
+    lines.extend(['### 검증 제한','변동 계약 산식은 검증된 기준가·할인율·floor/cap 입력 확보 전 자동 적용하지 않음. 시총·공매도·CTB 미확보. 외부 알림 미연결.','기존 기록 및 후속 수익률 추적 유지.'])
+    report='\n'.join(lines)+'\n'
+    with open('radar_report_ko.md','a',encoding='utf-8') as f: f.write(report)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
+    print(report)
+
 if __name__=='__main__':
     main()
     report_v3()
     provider_review()
     structural_report()
     operational_report()
+    integrated_report()
