@@ -8,9 +8,10 @@ jobs:
   test-telegram:
     runs-on: ubuntu-latest
     steps:
-      - name: Find Telegram Chat ID
+      - name: Verify Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 - <<'PY'
           import os
@@ -19,32 +20,42 @@ jobs:
           import urllib.error
 
           token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+          chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
 
-          def call(method):
+          def call(method, payload=None):
               try:
                   url = f"https://api.telegram.org/bot{token}/{method}"
-                  with urllib.request.urlopen(url, timeout=30) as res:
+                  req = urllib.request.Request(
+                      url,
+                      data=json.dumps(payload or {}).encode(),
+                      headers={"Content-Type": "application/json"}
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as res:
                       return json.load(res)["result"]
               except urllib.error.HTTPError as e:
-                  raise SystemExit(f"{method}: HTTP {e.code}") from None
+                  print(method, "HTTP", e.code)
+                  print(json.loads(e.read()).get("description", "").replace(token, "[MASKED]"))
+                  raise SystemExit(1) from None
               except Exception:
-                  raise SystemExit("Telegram request failed") from None
+                  raise SystemExit("Request failed") from None
 
           bot = call("getMe")
-          print("BOT USERNAME:", bot["username"])
+          print("BOT:", bot["username"])
 
           updates = call("getUpdates")
-          found = set()
+          ids = {
+              str(u["message"]["chat"]["id"])
+              for u in updates
+              if u.get("message", {}).get("chat", {}).get("type") == "private"
+          }
 
-          for update in updates:
-              msg = update.get("message", {})
-              chat = msg.get("chat", {})
-              if chat.get("type") == "private":
-                  found.add(chat["id"])
+          print("Private chats found:", len(ids))
+          print("Registered ID matches:", chat_id in ids)
 
-          for chat_id in found:
-              print("CHAT ID:", chat_id)
+          call("sendMessage", {
+              "chat_id": chat_id,
+              "text": "✅ 주식 포착기 연결 테스트 성공!"
+          })
 
-          if not found:
-              print("No private messages found. Send /start to the bot.")
+          print("MESSAGE SENT SUCCESSFULLY")
           PY
