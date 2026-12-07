@@ -353,17 +353,32 @@ def v4_report():
     print(report)
 
 
+def decode_provider_response(response):
+    import gzip, zlib
+    raw = response.read()
+    encoding = response.headers.get('Content-Encoding', '').lower().strip()
+    if encoding == 'gzip' or raw.startswith(b'\x1f\x8b'):
+        raw = gzip.decompress(raw)
+    elif encoding == 'deflate':
+        try: raw = zlib.decompress(raw)
+        except zlib.error: raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+    elif encoding not in ('', 'identity'):
+        raise ValueError('unsupported content encoding')
+    return json.loads(raw)
+
 def provider_test():
     # One request only; never print credentials or response error bodies.
     key=os.getenv('SEC_API_KEY','').strip()
     result={'status':'KEY_MISSING','requests':0,'filings':[]}
     if key:
         payload={'query':{'query_string':{'query':'formType:"8-K" OR formType:"6-K" OR formType:"RW"'}},'from':'0','size':'20','sort':[{'filedAt':{'order':'desc'}}]}
-        req=urllib.request.Request('https://api.sec-api.io',data=json.dumps(payload).encode(),headers={'Authorization':key,'Content-Type':'application/json'},method='POST')
+        req=urllib.request.Request('https://api.sec-api.io',data=json.dumps(payload).encode(),headers={'Authorization':key,'Content-Type':'application/json','Accept':'application/json','Accept-Encoding':'identity'},method='POST')
         result['requests']=1
         try:
             with urllib.request.urlopen(req,timeout=30) as response:
-                obj=json.load(response)
+                result['http_status']=response.status
+                result['content_encoding']=response.headers.get('Content-Encoding','identity')
+                obj=decode_provider_response(response)
             if not isinstance(obj.get('filings'),list): raise ValueError('unexpected response')
             universe=set(SCAN_UNIVERSE)
             result['status']='OK'
@@ -374,7 +389,7 @@ def provider_test():
         except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
         except Exception as e: result['status']='ERROR_'+type(e).__name__
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8')); data['sec_provider_test']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-    lines=['\n## V6 외부 SEC API 연결 테스트',f"상태: {result['status']} / 요청: {result['requests']}회 / 전체 반환: {result.get('returned','미확인')} / 탐색 대상 일치: {len(result['filings'])}",'최신 공시 20건 표본만 조회. 계약 원문 및 전체 탐색 미검증.']
+    lines=['\n## V7 외부 SEC API 연결 테스트',f"상태: {result['status']} / 요청: {result['requests']}회 / 전체 반환: {result.get('returned','미확인')} / 탐색 대상 일치: {len(result['filings'])}",f"HTTP: {result.get('http_status','미확인')} / 응답 압축: {result.get('content_encoding','미확인')}",'최신 공시 20건 표본만 조회. 계약 원문 및 전체 탐색 미검증.']
     for f in result['filings']:
         lines.append(f"- {f['ticker']} | {f['formType']} | {f['filedAt']} | {f['linkToFilingDetails']}")
     report='\n'.join(lines)+'\n'
