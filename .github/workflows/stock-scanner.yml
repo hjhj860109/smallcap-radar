@@ -17,3 +17,14 @@ jobs:
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
         run: python3 stock_scanner.py
+
+      - name: Save radar reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            radar_report.json
+            radar_report_ko.md
+          retention-days: 90
+          if-no-files-found: warn
