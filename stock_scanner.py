@@ -422,8 +422,10 @@ def provider_review():
         u=urllib.parse.urlsplit(url or '')
         return u.scheme=='https' and u.hostname=='www.sec.gov' and u.path.lower().startswith('/archives/edgar/data/') and not u.username and not u.password
     def fetch_doc(url):
-        # Provider render endpoint; SEC origin URL is evidence, not a direct fetch.
-        return request('https://render.sec-api.io?'+urllib.parse.urlencode({'url':url,'token':key}))
+        # Documented Download API; authentication stays in Authorization header.
+        if not valid(url): raise ValueError('invalid SEC document URL')
+        path=urllib.parse.urlsplit(url).path[len('/Archives/edgar/data/'): ]
+        return request('https://archive.sec-api.io/'+path)
     if key:
         try:
             forms=['8-K','6-K','RW','S-1','F-1','S-3','F-3','424B3','424B5','PRE 14A','DEF 14A']
@@ -457,6 +459,8 @@ def provider_review():
                             doc['price_mentions'].append({'label':m[1],'usd':float(m[2]),'excerpt':plain[max(0,m.start()-80):m.end()+100]})
                     except urllib.error.HTTPError as e:
                         doc['status']='HTTP_'+str(e.code)
+                    except urllib.error.URLError as e:
+                        doc['status']='NETWORK_'+type(e.reason).__name__
                     except Exception as e: doc['status']='ERROR_'+type(e).__name__
                     result['documents'].append(doc)
                     if doc['status'] in ('HTTP_401','HTTP_403','HTTP_429','HTTP_402'): break
@@ -465,7 +469,7 @@ def provider_review():
         except urllib.error.HTTPError as e: result['status']='HTTP_'+str(e.code)
         except Exception as e: result['status']='ERROR_'+type(e).__name__
     data['provider_review']=result; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-    lines=['\n## V8 외부 SEC 원문 및 계약 단서',f"상태: {result['status']} / 요청 시도 {result['requests']}/{budget} / 목록 일치 {len(result['filings'])}건",'최신 50건 표본, 최대 2개 공시 및 각 첨부 1건. 전체 탐색 아님.']
+    lines=['\n## V9 외부 SEC 원문 및 계약 단서',f"상태: {result['status']} / 요청 시도 {result['requests']}/{budget} / 목록 일치 {len(result['filings'])}건",'최신 50건 표본, 최대 2개 공시 및 각 첨부 1건. 전체 탐색 아님.']
     for d in result['documents']:
         lines.append(f"### {d['ticker']} | {d['kind']} | {d['status']} | [원문]({d['url']})")
         for e in d.get('evidence',[]): lines.append(f"- {e['category']}: {e['excerpt']}")
