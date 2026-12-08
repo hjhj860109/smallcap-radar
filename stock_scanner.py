@@ -690,10 +690,15 @@ def integrated_report():
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(report)
     print(report)
 
-if __name__=='__main__':
+
+from v14_upgrade import install
+install(globals())
+
+if __name__ == '__main__':
     main()
     report_v3()
     provider_review()
     structural_report()
     operational_report()
     integrated_report()
+
