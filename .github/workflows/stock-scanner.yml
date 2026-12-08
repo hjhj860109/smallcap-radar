@@ -4,7 +4,8 @@ name: Stock Scanner Test
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 14,18,22 * * 1-5'
+    - cron: '10 9,11,13,14,15,17,23 * * 1-5'
+    - cron: '40 20 * * 1-5'
 
 concurrency:
   group: smallcap-radar
@@ -16,16 +17,26 @@ permissions:
 jobs:
   scan-stocks:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/cache/restore@v4
         with:
-          path: radar_history.json
-          key: radar-history-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: radar-history-
+          path: |
+            radar_history.json
+            telegram_state.json
+          key: radar-v13-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            radar-v13-
+            radar-history-
+
+      - name: Install Image Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-noto-cjk
+          python3 -m pip install Pillow requests
 
       - name: Scan Stocks
         env:
@@ -34,13 +45,40 @@ jobs:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           SEC_API_KEY: ${{ secrets.SEC_API_KEY }}
           SEC_REQUEST_BUDGET: '3'
-        run: python3 stock_scanner.py
+          SCAN_SCHEDULE: ${{ github.event.schedule }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          env = os.environ.copy()
+          schedule = env.get("SCAN_SCHEDULE", "")
+
+          if env.get("EVENT_NAME") == "schedule":
+              if schedule == "40 20 * * 1-5":
+                  env["SEC_API_KEY"] = ""
+
+          subprocess.run(
+              ["python3", "stock_scanner.py"],
+              env=env,
+              check=True
+          )
+          PY
+
+      - name: Telegram Image Report
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 telegram_report.py
 
       - uses: actions/cache/save@v4
-        if: success()
+        if: always()
         with:
-          path: radar_history.json
-          key: radar-history-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            radar_history.json
+            telegram_state.json
+          key: radar-v13-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -50,99 +88,8 @@ jobs:
             radar_report.json
             radar_report_ko.md
             radar_history.json
+            telegram_state.json
+            radar_image.jpg
+            china_image.jpg
           retention-days: 90
           if-no-files-found: warn
-
-      - name: Telegram Notification
-        if: success()
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import json
-          import time
-          import urllib.request
-          import urllib.error
-          from pathlib import Path
-
-          token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-          chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-          if not token:
-              raise SystemExit("BOT_TOKEN missing")
-
-          if not chat_id:
-              raise SystemExit("CHAT_ID missing")
-
-          def call(method, payload=None):
-              url = f"https://api.telegram.org/bot{token}/{method}"
-
-              for attempt in range(3):
-                  req = urllib.request.Request(
-                      url,
-                      data=json.dumps(payload or {}).encode("utf-8"),
-                      headers={"Content-Type": "application/json"}
-                  )
-
-                  try:
-                      with urllib.request.urlopen(req, timeout=30) as res:
-                          result = json.load(res)
-
-                      if not result.get("ok"):
-                          raise SystemExit("Telegram API rejected request")
-
-                      return result["result"]
-
-                  except urllib.error.HTTPError as e:
-                      try:
-                          error = json.loads(e.read())
-                      except Exception:
-                          error = {}
-
-                      if e.code == 429 and attempt < 2:
-                          delay = error.get("parameters", {}).get("retry_after", 5)
-                          time.sleep(min(max(int(delay), 1), 60))
-                          continue
-
-                      detail = str(error.get("description", "Unknown error"))
-                      detail = detail.replace(token, "[MASKED]")
-                      detail = detail.replace(chat_id, "[MASKED]")
-
-                      print(f"{method}: HTTP {e.code}")
-                      print(detail)
-                      raise SystemExit(1) from None
-
-                  except Exception:
-                      raise SystemExit("Telegram network or request error") from None
-
-          bot = call("getMe")
-          print("BOT:", bot["username"])
-
-          report = Path("radar_report_ko.md")
-
-          if not report.exists():
-              raise SystemExit("Report not found")
-
-          message = "📡 미국 소형주 포착기\n\n"
-          message += report.read_text(encoding="utf-8")
-
-          chunks = [
-              message[i:i+1800]
-              for i in range(0, len(message), 1800)
-          ]
-
-          for index, chunk in enumerate(chunks, 1):
-              text = f"[{index}/{len(chunks)}]\n{chunk}"
-
-              call("sendMessage", {
-                  "chat_id": chat_id,
-                  "text": text
-              })
-
-              print(f"Telegram message {index}/{len(chunks)} sent")
-              time.sleep(1.2)
-
-          print("TELEGRAM DELIVERY SUCCESSFUL")
-          PY
