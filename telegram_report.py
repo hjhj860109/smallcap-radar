@@ -273,7 +273,9 @@ render(
     "china_image.jpg"
 )
 
-# 동일 거래일의 동일 관찰 결과는 중복 발송하지 않음.
+# 자동 실행 시 동일 결과 중복 발송 방지
+# 수동 실행 시 중복 여부와 관계없이 전송
+
 signature = {
     "session": data.get("session"),
     "top": [
@@ -306,7 +308,12 @@ if state.exists():
     except Exception:
         pass
 
-if old.get("digest") == digest:
+manual_run = os.getenv("GITHUB_EVENT_NAME", "") == "workflow_dispatch"
+
+if manual_run:
+    print("Manual run detected: force Telegram delivery")
+
+if old.get("digest") == digest and not manual_run:
     print("Duplicate report skipped")
 else:
     send(
@@ -330,5 +337,7 @@ else:
         json.dumps({"digest": digest}),
         encoding="utf-8"
     )
+
+    print("Telegram delivery complete: 3 reports sent")
 
 print("V13 IMAGE REPORT COMPLETE")
