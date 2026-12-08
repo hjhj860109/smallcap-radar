@@ -213,6 +213,72 @@ def news_screen(symbol):
         return {'status':'HEADLINES_ONLY','items':[{'headline':n.get('headline'),'date':n.get('created_at'),'url':n.get('url')} for n in data.get('news',[])]}
     except Exception as e: return {'status':'UNAVAILABLE','reason':str(e)}
 
+# V13: targeted fallback, separate bounded budget shared by candidates.
+TARGET_REQUESTS=0
+TARGET_STOP=False
+def targeted_request(url,payload=None):
+    global TARGET_REQUESTS,TARGET_STOP
+    key=os.getenv('SEC_API_KEY','').strip()
+    if not key: raise RuntimeError('SEC_API_KEY missing')
+    if TARGET_STOP: raise RuntimeError('provider suspended after access error')
+    if TARGET_REQUESTS>=max(1,min(30,int(os.getenv('SEC_TARGET_BUDGET','12')))):
+        raise RuntimeError('target budget exhausted')
+    TARGET_REQUESTS+=1
+    req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers={'Authorization':key,'Content-Type':'application/json','Accept-Encoding':'identity'})
+    try:
+        with urllib.request.urlopen(req,timeout=30) as response:
+            if payload is not None: return decode_provider_response(response)
+            import gzip,zlib
+            raw=response.read(8_000_001)
+            if len(raw)>8_000_000: raise ValueError('document too large')
+            enc=response.headers.get('Content-Encoding','').lower()
+            if enc=='gzip' or raw.startswith(b'\x1f\x8b'): raw=gzip.decompress(raw)
+            elif enc=='deflate': raw=zlib.decompress(raw)
+            elif enc not in ('','identity'): raise ValueError('unsupported encoding')
+            return raw.decode('utf-8-sig')
+    except urllib.error.HTTPError as e:
+        if e.code in (401,402,403,429): TARGET_STOP=True
+        raise
+
+def targeted_screen(symbol,asof,previous):
+    result=dict(previous)
+    result['errors']=list(previous.get('errors',[]))
+    result['filings']=list(previous.get('filings',[]))
+    result['evidence']=list(previous.get('evidence',[]))
+    result['provider_documents']=[]
+    result['source']='SEC_API_FALLBACK'
+    try:
+        if not re.fullmatch(r'[A-Z0-9.\-]+',symbol): raise ValueError('invalid ticker')
+        cutoff=(date.fromisoformat(asof)-timedelta(days=120)).isoformat()
+        q=f'ticker:"{symbol}" AND filedAt:[{cutoff} TO {asof}T23:59:59-05:00]'
+        obj=targeted_request('https://api.sec-api.io',{'query':{'query_string':{'query':q}},'from':'0','size':'20','sort':[{'filedAt':{'order':'desc'}}]})
+        if not isinstance(obj.get('filings'),list): raise ValueError('unexpected response')
+        forms={'8-K','6-K','S-1','S-3','F-1','F-3','424B3','424B5','10-Q','10-K','20-F','RW','4','PRE 14A','DEF 14A','EFFECT'}
+        rows=[f for f in obj['filings'] if f.get('ticker')==symbol and str(f.get('formType','')).removesuffix('/A') in forms]
+        for f in rows:
+            u=f.get('linkToFilingDetails')
+            if u not in {x.get('url') for x in result['filings']}: result['filings'].append({'form':f.get('formType'),'date':f.get('filedAt'),'url':u})
+        for f in rows[:1]:
+            urls=[('PRIMARY',f.get('linkToFilingDetails'))]
+            for d in (f.get('documentFormatFiles') or [])+(f.get('dataFiles') or []):
+                if re.match(r'EX-?(?:10|4|99)(?:\.|$)',str(d.get('type','')),re.I):
+                    urls.append(('EXHIBIT',d.get('documentUrl')))
+                    if len(urls)>=3: break
+            for kind,url in urls:
+                try:
+                    u=urllib.parse.urlsplit(url or '')
+                    if u.scheme!='https' or u.hostname!='www.sec.gov' or not u.path.lower().startswith('/archives/edgar/data/'): raise ValueError('invalid SEC URL')
+                    body=targeted_request('https://archive.sec-api.io/'+u.path[len('/Archives/edgar/data/'):])
+                    if len(body)<=100: raise ValueError('short response')
+                    result['evidence']+=evidence(body,url)
+                    result['provider_documents'].append({'kind':kind,'url':url})
+                except Exception as e: result['errors'].append(str(e))
+        result['status']='FALLBACK_PARTIAL' if result['provider_documents'] else 'FALLBACK_LIST_ONLY'
+    except Exception as e:
+        result['errors'].append(str(e)); result['status']='UNAVAILABLE'
+    result['coverage']='Targeted 120-day query, latest 20 records, up to one primary and two exhibits; not exhaustive'
+    return result
+
 def enrich(results,asof):
     # Deduplicate by symbol and keep initial candidates separate from re-ignition.
     selected={}
@@ -227,6 +293,9 @@ def enrich(results,asof):
         s=r['symbol']
         try: sec=sec_screen(s,mapping.get(s),asof) if not error else {'status':'UNAVAILABLE','reason':error}
         except Exception as e: sec={'status':'UNAVAILABLE','reason':str(e)}
+        if sec.get('reason') and not sec.get('errors'): sec['errors']=[sec['reason']]
+        if sec.get('status') in ('UNAVAILABLE','CIK_UNAVAILABLE') or sec.get('errors'):
+            sec=targeted_screen(s,asof,sec)
         item={'market':r,'sec':sec,'news':news_screen(s),'final_status':'MANUAL_VERIFICATION_REQUIRED'}
         output.append(item)
         print('=== STRUCTURE REVIEW',s,'==='); emit(item)
@@ -254,7 +323,7 @@ def event_leads(sec, today):
 
 def report_v3():
     p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8'))
-    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V11',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
+    today=datetime.now(ET).date(); lines=['# 미국 소형주 레이더 V13',f"기준 거래일: {data['session']} / 작성: {datetime.now(ET).isoformat()} / IEX",'점수는 수급 휴리스틱이며 상승 확률이 아님. SEC는 근거 후보 수집 단계.','']
     rows=data['market_results']; selected=data['structure_candidates']
     for label,key in [('급등 전 거래량','volume_first'),('조용한 매집 의심','quiet_accumulation'),('급등 후 재상승','reignition_watch')]:
         lines.extend(['## '+label]); seen=set()
@@ -269,6 +338,8 @@ def report_v3():
         lines.append(f"### {r['symbol']} — {r['phase']} / {r['score']}점")
         lines.append(f"SEC 상태: {sec.get('status')} / 공시 {len(sec.get('filings',[]))}건 / 오류 {len(sec.get('errors',[]))}건")
         if sec.get('reason'): lines.append(str(sec['reason']))
+        if sec.get('source'): lines.append(f"대체 조회: {sec['source']} / 원문 {sum(d['kind']=='PRIMARY' for d in sec.get('provider_documents',[]))} / 첨부 {sum(d['kind']=='EXHIBIT' for d in sec.get('provider_documents',[]))}")
+        for err in sec.get('errors',[])[:5]: lines.append('조회 오류: '+err)
         for key in PATTERNS:
             matches=[e for e in sec.get('evidence',[]) if e['category']==key]
             lines.append(f"- {key}: {'관련 문구 있음 (효력 미검증)' if matches else '확인 불가'}")
@@ -584,6 +655,11 @@ def integrated_report():
     for ticker in sorted(set(selected)|set(filings)):
         r=selected.get(ticker,{}); st=structures.get(ticker,{})
         docs=[d for d in st.get('documents',[]) if d.get('status')=='TEXT_RECEIVED']
+        known={d.get('url') for d in docs}
+        for item in data.get('structure_candidates',[]):
+            if item['market']['symbol']==ticker:
+                for d in item['sec'].get('provider_documents',[]):
+                    if d['url'] not in known: docs.append(d); known.add(d['url'])
         clues=sorted({k for d in docs for k,v in d.get('contract_clues',{}).items() if v})
         signal=bool(r.get('volume_first') or r.get('quiet_accumulation')) and (r.get('same_time_rvol') or 0)>=3 and -10<=r.get('change_pct',999)<=10
         if signal: category='수급 선행 관찰'
