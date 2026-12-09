@@ -1,4 +1,4 @@
-"""V16 compatibility upgrade for the supplied stock_scanner.py."""
+"""V17 compatibility upgrade for the supplied stock_scanner.py."""
 import os
 import re
 import json
@@ -77,7 +77,7 @@ def install(g):
         symbols = [a['symbol'] for a in assets if a['exchange'] in ('NASDAQ','NYSE') and a.get('tradable') and not re.search(r'\b(warrants?|units?|preferred|rights?|etf|etn)\b',a['name'],re.I)]
         g['SCAN_UNIVERSE'][:] = symbols
         counts, statuses = Counter(), Counter()
-        candidates, previous, missing = {}, {}, []
+        candidates, previous, missing, fallback = {}, {}, [], {}
         def isday(z, day):
             return bool(z.get('t') and dt(z['t']).date().isoformat()==day)
         def accept(s, x, prior):
@@ -91,7 +91,11 @@ def install(g):
                 counts['outside_session'] += 1; return
             t=x.get('latestTrade') or {}; d=x.get('dailyBar') or {}
             if not isday(t,day) or not timedelta(minutes=-1)<=now-dt(t['t'])<=timedelta(minutes=5):
-                counts['trade_missing_or_stale']+=1; return
+                counts['trade_missing_or_stale']+=1
+                counts['trade_missing' if not t.get('t') else 'trade_stale']+=1
+                if .1<=close<=5:
+                    fallback[s]=close
+                return
             if not .1<=t.get('p',0)<=5:
                 counts['price_excluded']+=1; return
             v=d.get('v',0) if isday(d,day) else 0
@@ -115,6 +119,26 @@ def install(g):
                 prior=next((b for b in hist.get(s,[]) if isday(b,prev)),{})
                 if prior: counts['previous_close_recovered']+=1
                 accept(s,x,prior)
+        # Query only the current session first, then fetch history for liquid, fresh matches.
+        if phase and fallback:
+            a,b=g['phases'](cal[-1])[phase]
+            for batch in batches(list(fallback),100):
+                try:
+                    recent=bars(batch,timeframe='1Min',start=max(a,now-timedelta(minutes=30)).isoformat(),end=now.isoformat(),adjustment='split')
+                except Exception as e:
+                    counts['fallback_fetch_error']+=len(batch); continue
+                for symbol in batch:
+                    cur=sorted([x for x in recent.get(symbol,[]) if a<=dt(x['t'])<now],key=lambda x:x['t'])
+                    if not cur:
+                        counts['fallback_no_bars']+=1; continue
+                    if now-dt(cur[-1]['t'])>timedelta(minutes=5):
+                        counts['fallback_stale']+=1; continue
+                    if not .1<=cur[-1]['c']<=5:
+                        counts['fallback_price_excluded']+=1; continue
+                    if len(cur)<6 or g['vol'](cur)<1000:
+                        counts['fallback_sparse']+=1; continue
+                    candidates[symbol]=(fallback[symbol],None)
+                    counts['fallback_recovered']+=1
         daily, results = {}, []
         for batch in batches(list(candidates),100):
             try: data=bars(batch,timeframe='1Day',start=at(cal[0]['date'],'00:00').isoformat(),adjustment='split')
@@ -141,13 +165,13 @@ def install(g):
                     statuses['ERROR']+=1; print('EVALUATE ERROR',s,type(e).__name__)
         watch[:]=sorted(previous.values(),key=lambda x:x['previous_dollar_volume'],reverse=True)[:30] if not results else []
         diagnostics.update(feed=feed,phase=phase,universe=len(symbols),liquidity_matches=len(candidates),filters=dict(counts),minute_status=dict(statuses),valid_results=len(results),status='VALID_OBSERVATIONS' if results else 'NO_VALID_LIVE_ANALYSIS')
-        print('V16 DIAGNOSTICS:',diagnostics)
+        print('V17 DIAGNOSTICS:',diagnostics)
         g['enrich'](results,day)
-        p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8')); data['v15_diagnostics']=diagnostics; data['v16_diagnostics']=diagnostics; data['previous_session_watch']=watch; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+        p=Path('radar_report.json'); data=json.loads(p.read_text(encoding='utf-8')); data['v15_diagnostics']=diagnostics; data['v16_diagnostics']=diagnostics; data['v17_diagnostics']=diagnostics; data['previous_session_watch']=watch; p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
 
     def report_v3():
         original_report()
-        p=Path('radar_report_ko.md'); p.write_text(p.read_text(encoding='utf-8').replace('레이더 V13','레이더 V16').replace(' / IEX',' / '+g['FEED'].upper()),encoding='utf-8')
+        p=Path('radar_report_ko.md'); p.write_text(p.read_text(encoding='utf-8').replace('레이더 V13','레이더 V17').replace(' / IEX',' / '+g['FEED'].upper()),encoding='utf-8')
 
     def provider_review():
         remaining=budget-g['TARGET_REQUESTS']
@@ -170,9 +194,9 @@ def install(g):
             (kept if item['price_filter']=='PASS' else excluded).append(item)
         v['candidates']=kept; v['china_sample']=[x for x in v['china_sample'] if x['ticker'] in {i['ticker'] for i in kept}]
         data['v14']={'candidates':kept,'excluded_or_unverified':excluded,'verified_entry_count':0,'market_cap_filter':'UNAVAILABLE','contract_effectiveness':'UNVERIFIED'}
-        data['v15']=dict(data['v14'],diagnostics=diagnostics,previous_session_watch=watch); data['v16']=data['v15']
+        data['v15']=dict(data['v14'],diagnostics=diagnostics,previous_session_watch=watch); data['v16']=data['v15']; data['v17']=data['v15']
         p.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
-        lines=['\n## V16 최종 데이터 진단','가격 $0.10~$5 / 시총 미확인: 검증 소형주 0건',f"데이터: {diagnostics.get('status')} / {diagnostics.get('feed')} / {diagnostics.get('phase')}",f"필터 진단: {diagnostics.get('filters')}",f"분봉 진단: {diagnostics.get('minute_status')}",f"외부 SEC 요청: {g['TARGET_REQUESTS']+data.get('provider_review',{}).get('requests',0)}/{budget}"]
+        lines=['\n## V17 최종 데이터 진단','가격 $0.10~$5 / 시총 미확인: 검증 소형주 0건',f"데이터: {diagnostics.get('status')} / {diagnostics.get('feed')} / {diagnostics.get('phase')}",f"필터 진단: {diagnostics.get('filters')}",f"분봉 진단: {diagnostics.get('minute_status')}",f"외부 SEC 요청: {g['TARGET_REQUESTS']+data.get('provider_review',{}).get('requests',0)}/{budget}"]
         for item in kept[:10]:
             r=item.get('market',{}); lines.append(f"- {item['ticker']} | {item['category']} | {r.get('flow_state','미확인')} | 점수 {r.get('score','미확인')} | 시총 미확인 / 보류")
         lines.append('제외 또는 가격 미확인: '+(', '.join(x['ticker'] for x in excluded) or '없음'))
