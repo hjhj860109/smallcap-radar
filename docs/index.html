@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>급등 구조 레이더</title>
+<style>
+body{font:16px system-ui;background:#101827;color:#eef2ff;margin:20px;max-width:700px}
+button,select,input{font:inherit;padding:12px;border-radius:10px;border:1px solid #64748b;background:#202c40;color:white}
+button{background:#166534;width:100%;margin:12px 0}
+article{background:#202c40;padding:16px;border-radius:12px;margin:12px 0}
+small{color:#b9c5d8}
+a{color:#93c5fd}
+h1{font-size:25px}
+label{display:block;margin:12px 0}
+</style>
+</head>
+<body>
+<h1>📡 급등 구조 레이더 V1</h1>
+<small>급등 선행 구조 검색 시스템</small>
+
+<label>종목
+<input id="ticker" placeholder="전체 종목">
+</label>
+
+<label>검색 구조
+<select id="kind">
+<option value="">전체 구조</option>
+<option>Baby Shelf</option>
+<option>사모 원가</option>
+<option>리셋</option>
+<option>희석 차단</option>
+<option>상장유지</option>
+<option>예정 호재</option>
+<option>자금 부족</option>
+<option>매집</option>
+</select>
+</label>
+
+<button id="run">전체 급등 구조 검색</button>
+<p id="status">SEC 분석 엔진 연결 대기</p>
+<main id="results"></main>
+
+<script>
+const el=id=>document.getElementById(id);
+
+function add(parent,tag,value){
+ const n=document.createElement(tag);
+ n.textContent=value;
+ parent.append(n);
+ return n;
+}
+
+el('run').onclick=async()=>{
+ el('run').disabled=true;
+ el('results').replaceChildren();
+ el('status').textContent='검색 중...';
+
+ try{
+ const r=await fetch('./structures.json',{
+ cache:'no-store'
+ });
+ if(!r.ok)throw Error('분석 데이터 연결 대기');
+ const d=await r.json();
+ const q=el('ticker').value.trim().toUpperCase();
+ const k=el('kind').value;
+
+ const rows=d.candidates.filter(x=>
+ (!q||String(x.ticker).toUpperCase()===q)&&
+ (!k||(x.structures||[]).some(s=>s.type===k))
+ );
+
+ el('status').textContent=
+ `갱신: ${d.updated_at||'미갱신'} / 후보 ${rows.length}건`;
+
+ if(!rows.length){
+ add(el('results'),'p','저장된 후보 없음. 전체 시장에 후보가 없다는 의미는 아닙니다.');
+ }
+
+ for(const x of rows){
+ const a=add(el('results'),'article','');
+ add(a,'h2',x.ticker);
+ add(a,'p',x.status||'검증 필요');
+
+ for(const s of x.structures||[]){
+ add(a,'h3',s.type);
+ add(a,'p',s.detail||'확인 불가');
+
+ if(s.url){
+ try{
+ const u=new URL(s.url);
+ if(u.protocol==='https:'&&
+ (u.hostname==='sec.gov'||u.hostname.endsWith('.sec.gov'))){
+ const l=add(a,'a','SEC 공시 원문');
+ l.href=u.href;
+ l.target='_blank';
+ l.rel='noopener noreferrer';
+ }
+ }catch{}
+ }
+ }
+ }
+ }catch(e){
+ el('status').textContent=e.message;
+ }finally{
+ el('run').disabled=false;
+ }
+};
+</script>
+</body>
+</html>
