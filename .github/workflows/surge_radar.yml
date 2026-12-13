@@ -1,1 +1,44 @@
-ㅂ
+name: Surge DNA Radar
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surge-dna-radar
+  cancel-in-progress: false
+
+jobs:
+  surge-history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate Python
+        run: python -m py_compile surge_history.py
+
+      - name: Collect Historical Surges
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          ALPACA_FEED: iex
+        run: python -u surge_history.py
+
+      - name: Upload Surge History
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surge-history
+          path: |
+            surge_history.json
+            surge_controls.jsonl
+          if-no-files-found: warn
+          retention-days: 30
