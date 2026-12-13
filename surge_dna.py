@@ -1,4 +1,4 @@
-import os, re, json, time, html, random, hashlib, urllib.request, urllib.error, urllib.parse
+import os, re, json, time, html, random, hashlib, urllib.request, urllib.error, urllib.parse, gzip
 from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -7,9 +7,8 @@ from functools import lru_cache
 NOW=datetime.now(ZoneInfo('America/New_York')); TODAY=NOW.date().isoformat()
 UA=os.getenv('SEC_USER_AGENT','').strip(); KEY=os.getenv('SEC_API_KEY','').strip()
 CACHE=Path('surge_sec_cache'); CACHE.mkdir(exist_ok=True)
-BLOCK=set(); errors=[]; requests=Counter()
-BUDGET=max(0,min(8,int(os.getenv('SEC_REQUEST_BUDGET','3'))))
-PUBLIC_BUDGET=1800
+BLOCK=set(); errors=[]; requests=Counter(); diagnostics=[]
+BUDGET=max(0,min(8,int(os.getenv('SEC_REQUEST_BUDGET','3')))); PUBLIC_BUDGET=1800
 PATTERNS={
 'BABY_SHELF':r'baby shelf|general instruction i\.?b\.?[56]|one.third.{0,150}public float',
 'RESET':r'reset (?:date|price|period)|price adjustment date|repricing date',
@@ -24,12 +23,14 @@ PATTERNS={
 'WARRANT':r'warrant exercise price|cashless exercise|warrant inducement|full.ratchet',
 'CATALYST':r'pdufa|top.line results|clinical trial results|definitive merger agreement|anticipated closing date'}
 FORMS=set('8-K 6-K 10-Q 10-K 20-F 40-F S-1 S-3 F-1 F-3 424B3 424B5 EFFECT RW'.split())|{'PRE 14A','DEF 14A'}
-
+def record(stage,e):
+    item={'stage':stage,'error':str(e)}; errors.append(item)
+    if len(errors)<=15: print('SEC ERROR',item,flush=True)
 def fetch(url,payload=None,provider=False):
-    host=urllib.parse.urlsplit(url).hostname
-    key=hashlib.sha256((url+json.dumps(payload,sort_keys=True)).encode()).hexdigest(); file=CACHE/key
-    if file.exists() and time.time()-file.stat().st_mtime<86400: return file.read_text(encoding='utf-8')
-    group='provider' if provider else 'public'
+    host=urllib.parse.urlsplit(url).hostname; group='provider' if provider else 'public'
+    file=CACHE/hashlib.sha256((url+json.dumps(payload,sort_keys=True)).encode()).hexdigest()
+    immutable='/Archives/edgar/data/' in url and not url.endswith('index.json') or host=='archive.sec-api.io'
+    if file.exists() and (immutable or time.time()-file.stat().st_mtime<86400): return file.read_text(encoding='utf-8')
     if host in BLOCK or (provider and 'provider' in BLOCK): raise RuntimeError('ACCESS_BLOCKED')
     if provider and not KEY: raise RuntimeError('KEY_MISSING')
     if not provider and '@' not in UA: raise RuntimeError('SEC_USER_AGENT contact required')
@@ -42,23 +43,21 @@ def fetch(url,payload=None,provider=False):
             req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=headers)
             with urllib.request.urlopen(req,timeout=20) as r: raw=r.read(8000001)
             if len(raw)>8000000: raise RuntimeError('DOCUMENT_TOO_LARGE')
-            import gzip
             if raw.startswith(b'\x1f\x8b'): raw=gzip.decompress(raw)
+            if len(raw)>8000000: raise RuntimeError('DOCUMENT_TOO_LARGE')
             text=raw.decode('utf-8-sig'); file.write_text(text,encoding='utf-8'); return text
         except urllib.error.HTTPError as e:
-            if e.code in (401,402,403,429):
-                BLOCK.add('provider' if provider else host); raise
+            item={'group':group,'host':host,'path':urllib.parse.urlsplit(url).path,'http_status':e.code,'retry_after':e.headers.get('Retry-After')}; diagnostics.append(item); print('HTTP DIAGNOSTIC',json.dumps(item),flush=True)
+            if e.code in (401,402,403,429): BLOCK.add('provider' if provider else host); raise
             if e.code not in (500,502,503,504) or attempt==2: raise
             time.sleep(2**attempt)
-
-def record(stage,e): errors.append({'stage':stage,'error':str(e)})
 def plain(raw): return re.sub(r'\s+',' ',html.unescape(re.sub(r'<[^>]+>',' ',re.sub(r'<(script|style)\b[^>]*>.*?</\1>',' ',raw,flags=re.I|re.S))))
 def mapping():
-    try: return {v['ticker'].upper():str(v['cik_str']) for v in json.loads(fetch('https://www.sec.gov/files/company_tickers.json')).values()}
+    url='https://www.sec.gov/files/company_tickers.json'
+    try: return {v['ticker'].upper():str(v['cik_str']) for v in json.loads(fetch(url)).values()}
     except Exception as e: record('ticker_map',e); return {}
 @lru_cache(maxsize=3000)
 def submissions(cik): return json.loads(fetch('https://data.sec.gov/submissions/CIK'+cik.zfill(10)+'.json'))
-
 def inspect(ticker,cutoff,m):
     result=dict(ticker=ticker,cutoff=cutoff,status='UNVERIFIED',features=[],evidence=[],filings_reviewed=0)
     start=(datetime.fromisoformat(cutoff)-timedelta(days=90)).date().isoformat(); cik=m.get(ticker); docs=[]; complete=True
@@ -78,9 +77,10 @@ def inspect(ticker,cutoff,m):
         try:
             q=f'ticker:"{ticker}" AND filedAt:[{start} TO {cutoff}}}'
             obj=json.loads(fetch('https://api.sec-api.io',{'query':{'query_string':{'query':q}},'from':'0','size':'20','sort':[{'filedAt':{'order':'desc'}}]},True))
+            print('PROVIDER QUERY OK',ticker,'records',len(obj.get('filings',[])),flush=True)
             for f in obj.get('filings',[]):
                 day=str(f.get('filedAt',''))[:10]; form=f.get('formType',''); url=f.get('linkToFilingDetails',''); u=urllib.parse.urlsplit(url)
-                if f.get('ticker')!=ticker or not start<=day<cutoff or form.removesuffix('/A') not in FORMS or u.hostname!='www.sec.gov' or not u.path.startswith('/Archives/edgar/data/'): continue
+                if f.get('ticker')!=ticker or not start<=day<cutoff or form.removesuffix('/A') not in FORMS or u.scheme!='https' or u.hostname!='www.sec.gov' or not u.path.startswith('/Archives/edgar/data/'): continue
                 docs.append((url,day,form,fetch('https://archive.sec-api.io/'+u.path[len('/Archives/edgar/data/'):],provider=True))); result['filings_reviewed']+=1; break
         except Exception as e: record(ticker+' fallback',e)
     for url,day,form,raw in docs:
@@ -92,8 +92,8 @@ def inspect(ticker,cutoff,m):
                 if len(result['evidence'])<40: result['evidence'].append(dict(type=name,date=day,form=form,url=url,excerpt=text[max(0,match.start()-120):match.end()+180]))
     result['features']=sorted(set(result['features'])); result['status']='SCREENED' if complete and docs else 'PARTIAL' if docs else 'UNVERIFIED'
     return result
-
 def main():
+    print('SEC CONFIG: contact_valid=', '@' in UA,'provider_key_present=',bool(KEY),'provider_budget=',BUDGET,flush=True)
     events=json.loads(Path('surge_history.json').read_text())['events']; controls=[json.loads(x) for x in Path('surge_controls.jsonl').read_text().splitlines() if x.strip()]
     bydate=defaultdict(list)
     for x in controls: bydate[x['date']].append(x)
@@ -106,6 +106,8 @@ def main():
         if len(pairs)>=100: break
     m=mapping(); positive=[]; negative=[]; valid=[]
     for i,(e,c) in enumerate(pairs,1):
+        if not m and (not KEY or 'provider' in BLOCK or requests['provider']>=BUDGET):
+            print('STOP: no ticker mapping and provider unavailable',flush=True); break
         print('PAIR',i,len(pairs),e['ticker'],c['ticker'],flush=True)
         a=inspect(e['ticker'],e['date'],m); b=inspect(c['ticker'],c['date'],m); a['market']=e; b['market']=c; positive.append(a); negative.append(b)
         if a['status']==b['status']=='SCREENED': valid.append((a,b))
@@ -123,10 +125,11 @@ def main():
         if matches and r['status']=='SCREENED':
             r.update(price=row['close'],price_date=latest,matched_features=matches,match_score=round(sum(min(stats[f]['relative_frequency'],5) for f in matches),2),judgment='MANUAL_REVIEW',trigger_date='UNVERIFIED',required_price='UNVERIFIED'); candidates.append(r)
     candidates.sort(key=lambda x:x['match_score'],reverse=True)
-    report=dict(generated_at=NOW.isoformat(),historical_surge_count=len(events),historical_control_count=len(controls),positive=positive,negative=negative,pattern_statistics=stats,candidate_pool=len(pool),candidate_limit=200,candidates=candidates,market_watch=watch,errors=errors,requests=dict(requests),blocked=sorted(BLOCK),validation='EXPLORATORY_ONLY')
+    report=dict(generated_at=NOW.isoformat(),historical_surge_count=len(events),historical_control_count=len(controls),positive=positive,negative=negative,pattern_statistics=stats,candidate_pool=len(pool),candidate_limit=200,candidates=candidates,market_watch=watch,errors=errors,requests=dict(requests),blocked=sorted(BLOCK),diagnostics=diagnostics,validation='EXPLORATORY_ONLY')
     Path('surge_dna.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     lines=['# SURGE DNA 급등 구조 레이더',f'기준일 {TODAY} / 가격 기준 {latest}',f'급등 {len(events)}건 / 비교군 {len(controls)}건',f'비교 가능한 공시 표본 {n}쌍 / 오류 {len(errors)}건',f'공시 요청 {dict(requests)} / 차단 {sorted(BLOCK)}','표본 탐색 결과이며 상승 확률 아님. 계약 효력 및 가격 미검증.']
     if n<20: lines.append('공시 표본 부족: 구조 점수 산출 금지. 후보 없음으로 해석 금지.')
+    for d in diagnostics: lines.append(f"- HTTP {d['http_status']} / {d['group']} / {d['host']}")
     for f,s in stats.items(): lines.append(f"- {f}: {s['surge_count']}/{n} vs {s['control_count']}/{n}, 빈도비 {s['relative_frequency']}")
     lines.append('## 구조 검토 후보')
     for r in candidates[:20]: lines.append(f"- {r['ticker']} ${r['price']} / {r['match_score']} / {', '.join(r['matched_features'])} / 계약 검증 필요")
@@ -135,9 +138,4 @@ def main():
     message='\n'.join(lines); Path('surge_dna_report.md').write_text(message,encoding='utf-8'); print(message)
     if os.getenv('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(message+'\n')
-    token=os.getenv('TELEGRAM_BOT_TOKEN','').strip(); chat=os.getenv('TELEGRAM_CHAT_ID','').strip()
-    if token and chat:
-        try:
-            with urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage',data=urllib.parse.urlencode({'chat_id':chat,'text':message[:3900]}).encode()),timeout=30) as r: r.read()
-        except Exception: print('Telegram delivery failed')
 if __name__=='__main__': main()
