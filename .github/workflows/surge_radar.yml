@@ -16,25 +16,26 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Restore SEC Cache
-        uses: actions/cache/restore@v4
+      - name: Install image dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+          python -m pip install Pillow requests
+
+      - uses: actions/cache/restore@v4
         with:
           path: surge_sec_cache
-          key: surge-sec-${{ github.run_id }}
+          key: surge-sec-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: surge-sec-
 
       - name: Validate Python
-        run: |
-          python -m py_compile surge_history.py
-          python -m py_compile surge_dna.py
+        run: python -m py_compile surge_history.py surge_dna.py surge_image.py
 
       - name: Collect Historical Surges
         env:
@@ -46,20 +47,24 @@ jobs:
       - name: Analyze Surge DNA
         env:
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEC_API_KEY: ${{ secrets.SEC_API_KEY }}
+          SEC_REQUEST_BUDGET: '3'
         run: python -u surge_dna.py
 
-      - name: Save SEC Cache
+      - name: Send Image Report
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -u surge_image.py
+
+      - uses: actions/cache/save@v4
         if: always()
-        uses: actions/cache/save@v4
         with:
           path: surge_sec_cache
-          key: surge-sec-${{ github.run_id }}
+          key: surge-sec-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload Reports
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: surge-dna-report
           path: |
@@ -67,5 +72,6 @@ jobs:
             surge_controls.jsonl
             surge_dna.json
             surge_dna_report.md
+            surge_dna_report.png
           if-no-files-found: warn
           retention-days: 30
