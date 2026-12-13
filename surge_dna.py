@@ -1,779 +1,143 @@
-import os
-import re
-import json
-import time
-import html
-import random
-import urllib.request
-import urllib.error
-import urllib.parse
-
+import os, re, json, time, html, random, hashlib, urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from collections import Counter, defaultdict
 from functools import lru_cache
+NOW=datetime.now(ZoneInfo('America/New_York')); TODAY=NOW.date().isoformat()
+UA=os.getenv('SEC_USER_AGENT','').strip(); KEY=os.getenv('SEC_API_KEY','').strip()
+CACHE=Path('surge_sec_cache'); CACHE.mkdir(exist_ok=True)
+BLOCK=set(); errors=[]; requests=Counter()
+BUDGET=max(0,min(8,int(os.getenv('SEC_REQUEST_BUDGET','3'))))
+PUBLIC_BUDGET=1800
+PATTERNS={
+'BABY_SHELF':r'baby shelf|general instruction i\.?b\.?[56]|one.third.{0,150}public float',
+'RESET':r'reset (?:date|price|period)|price adjustment date|repricing date',
+'ATM':r'at.the.market (?:offering|sales agreement)|equity distribution agreement',
+'DILUTION_RESTRICTION':r'shall not.{0,150}at.the.market|prohibited from.{0,150}issuance|restriction on subsequent|shall not.{0,100}variable rate transaction',
+'CONVERTIBLE':r'convertible (?:promissory note|debenture|note)|conversion price',
+'VARIABLE_PRICE':r'lowest.{0,100}(?:vwap|closing price)|variable conversion price|floor price',
+'EQUITY_LINE':r'standby equity purchase agreement|equity line of credit|committed equity facility',
+'LISTING_PRESSURE':r'minimum bid price requirement|bid price deficiency|regain compliance|delisting determination',
+'REVERSE_SPLIT':r'reverse (?:stock|share) split|share consolidation',
+'CASH_PRESSURE':r'substantial doubt.{0,180}going concern|insufficient cash|additional (?:financing|capital) will be required',
+'WARRANT':r'warrant exercise price|cashless exercise|warrant inducement|full.ratchet',
+'CATALYST':r'pdufa|top.line results|clinical trial results|definitive merger agreement|anticipated closing date'}
+FORMS=set('8-K 6-K 10-Q 10-K 20-F 40-F S-1 S-3 F-1 F-3 424B3 424B5 EFFECT RW'.split())|{'PRE 14A','DEF 14A'}
 
-ET = ZoneInfo("America/New_York")
-NOW = datetime.now(ET)
-TODAY = NOW.date().isoformat()
-
-UA = os.environ["SEC_USER_AGENT"].strip()
-
-if not UA:
-    raise RuntimeError("SEC_USER_AGENT missing")
-
-SEC = "https://www.sec.gov"
-DATA = "https://data.sec.gov"
-
-CACHE = Path("surge_sec_cache")
-CACHE.mkdir(exist_ok=True)
-
-FORMS = {
-    "8-K", "6-K", "10-Q", "10-K",
-    "20-F", "40-F", "S-1", "S-1/A",
-    "S-3", "S-3/A", "F-1", "F-1/A",
-    "F-3", "F-3/A", "424B3", "424B5",
-    "EFFECT", "PRE 14A", "DEF 14A"
-}
-
-PATTERNS = {
-    "BABY_SHELF": [
-        r"baby shelf",
-        r"general instruction i\.?b\.?6",
-        r"general instruction i\.?b\.?5",
-        r"one.third.{0,150}public float"
-    ],
-    "RESET": [
-        r"reset date",
-        r"reset price",
-        r"reset period",
-        r"price adjustment date",
-        r"repricing date"
-    ],
-    "ATM": [
-        r"at.the.market offering",
-        r"at.the.market sales agreement",
-        r"equity distribution agreement"
-    ],
-    "DILUTION_RESTRICTION": [
-        r"shall not.{0,150}at.the.market",
-        r"prohibited from.{0,150}issuance",
-        r"restriction on subsequent",
-        r"shall not.{0,100}variable rate transaction"
-    ],
-    "CONVERTIBLE": [
-        r"convertible promissory note",
-        r"convertible debenture",
-        r"convertible note",
-        r"conversion price"
-    ],
-    "VARIABLE_PRICE": [
-        r"lowest.{0,100}vwap",
-        r"lowest.{0,100}closing price",
-        r"variable conversion price",
-        r"floor price"
-    ],
-    "EQUITY_LINE": [
-        r"standby equity purchase agreement",
-        r"equity line of credit",
-        r"committed equity facility"
-    ],
-    "LISTING_PRESSURE": [
-        r"minimum bid price requirement",
-        r"bid price deficiency",
-        r"regain compliance",
-        r"delisting determination"
-    ],
-    "REVERSE_SPLIT": [
-        r"reverse stock split",
-        r"reverse share split",
-        r"share consolidation"
-    ],
-    "CASH_PRESSURE": [
-        r"substantial doubt.{0,180}going concern",
-        r"insufficient cash",
-        r"additional financing will be required",
-        r"additional capital will be required"
-    ],
-    "WARRANT": [
-        r"warrant exercise price",
-        r"cashless exercise",
-        r"warrant inducement",
-        r"full.ratchet"
-    ],
-    "CATALYST": [
-        r"pdufa",
-        r"top.line results",
-        r"clinical trial results",
-        r"definitive merger agreement",
-        r"anticipated closing date"
-    ]
-}
-
-MAX_EVENTS = 100
-MAX_CONTROLS = 100
-MAX_CANDIDATES = 200
-MAX_FILINGS = 5
-LOOKBACK = 90
-
-errors = []
-
-
-def fetch(url):
-    import hashlib
-
-    key = hashlib.sha256(
-        url.encode()
-    ).hexdigest()
-
-    file = CACHE / key
-
-    if file.exists():
-        age = time.time() - file.stat().st_mtime
-        if age < 86400:
-            return file.read_text(
-                encoding="utf-8"
-            )
-
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Accept-Encoding": "identity"
-        }
-    )
-
-    for attempt in range(4):
-        time.sleep(0.25)
-
+def fetch(url,payload=None,provider=False):
+    host=urllib.parse.urlsplit(url).hostname
+    key=hashlib.sha256((url+json.dumps(payload,sort_keys=True)).encode()).hexdigest(); file=CACHE/key
+    if file.exists() and time.time()-file.stat().st_mtime<86400: return file.read_text(encoding='utf-8')
+    group='provider' if provider else 'public'
+    if host in BLOCK or (provider and 'provider' in BLOCK): raise RuntimeError('ACCESS_BLOCKED')
+    if provider and not KEY: raise RuntimeError('KEY_MISSING')
+    if not provider and '@' not in UA: raise RuntimeError('SEC_USER_AGENT contact required')
+    headers={'User-Agent':UA or 'SurgeRadar','Accept-Encoding':'identity'}
+    if provider: headers.update(Authorization=KEY, **{'Content-Type':'application/json'})
+    for attempt in range(3):
+        if requests[group]>=(BUDGET if provider else PUBLIC_BUDGET): raise RuntimeError('BUDGET_EXHAUSTED')
+        requests[group]+=1; time.sleep(.3)
         try:
-            with urllib.request.urlopen(
-                req, timeout=25
-            ) as response:
-                text = response.read().decode(
-                    "utf-8", errors="replace"
-                )
-
-            file.write_text(
-                text, encoding="utf-8"
-            )
-            return text
-
+            req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=headers)
+            with urllib.request.urlopen(req,timeout=20) as r: raw=r.read(8000001)
+            if len(raw)>8000000: raise RuntimeError('DOCUMENT_TOO_LARGE')
+            import gzip
+            if raw.startswith(b'\x1f\x8b'): raw=gzip.decompress(raw)
+            text=raw.decode('utf-8-sig'); file.write_text(text,encoding='utf-8'); return text
         except urllib.error.HTTPError as e:
-            if e.code not in (
-                429, 500, 502, 503, 504
-            ):
-                raise
+            if e.code in (401,402,403,429):
+                BLOCK.add('provider' if provider else host); raise
+            if e.code not in (500,502,503,504) or attempt==2: raise
+            time.sleep(2**attempt)
 
-            if attempt == 3:
-                raise
-
-            time.sleep(3 * (attempt + 1))
-
-
-def get_json(url):
-    return json.loads(fetch(url))
-
-
-def plain(raw):
-    raw = re.sub(
-        r"<(script|style)\b[^>]*>.*?</\1>",
-        " ", raw,
-        flags=re.I | re.S
-    )
-    raw = re.sub(r"<[^>]+>", " ", raw)
-    return re.sub(
-        r"\s+", " ", html.unescape(raw)
-    )
-
-
-def ticker_map():
-    data = get_json(
-        SEC + "/files/company_tickers.json"
-    )
-
-    return {
-        v["ticker"].upper(): str(v["cik_str"])
-        for v in data.values()
-    }
-
-
+def record(stage,e): errors.append({'stage':stage,'error':str(e)})
+def plain(raw): return re.sub(r'\s+',' ',html.unescape(re.sub(r'<[^>]+>',' ',re.sub(r'<(script|style)\b[^>]*>.*?</\1>',' ',raw,flags=re.I|re.S))))
+def mapping():
+    try: return {v['ticker'].upper():str(v['cik_str']) for v in json.loads(fetch('https://www.sec.gov/files/company_tickers.json')).values()}
+    except Exception as e: record('ticker_map',e); return {}
 @lru_cache(maxsize=3000)
-def submissions(cik):
-    return get_json(
-        DATA + "/submissions/CIK"
-        + cik.zfill(10) + ".json"
-    )
+def submissions(cik): return json.loads(fetch('https://data.sec.gov/submissions/CIK'+cik.zfill(10)+'.json'))
 
-
-def filing_rows(data):
-    recent = data["filings"]["recent"]
-
-    for i, form in enumerate(recent["form"]):
-        yield {
-            "form": form,
-            "date": recent["filingDate"][i],
-            "accession": recent[
-                "accessionNumber"
-            ][i],
-            "document": recent[
-                "primaryDocument"
-            ][i]
-        }
-
-
-@lru_cache(maxsize=5000)
-def filing_documents(cik, accession, doc):
-    base = (
-        SEC + "/Archives/edgar/data/"
-        + str(int(cik)) + "/"
-        + accession.replace("-", "") + "/"
-    )
-
-    url = base + urllib.parse.quote(doc)
-
-    docs = [(url, plain(fetch(url)))]
-
+def inspect(ticker,cutoff,m):
+    result=dict(ticker=ticker,cutoff=cutoff,status='UNVERIFIED',features=[],evidence=[],filings_reviewed=0)
+    start=(datetime.fromisoformat(cutoff)-timedelta(days=90)).date().isoformat(); cik=m.get(ticker); docs=[]; complete=True
     try:
-        index = fetch(
-            base + accession + "-index.htm"
-        )
-
-        links = re.findall(
-            r'href="([^"]+)"',
-            index,
-            flags=re.I
-        )
-
-        exhibits = []
-
-        for link in links:
-            name = link.split("/")[-1]
-
-            if not re.search(
-                r"(exhibit|ex10|ex4|ex99|ex_10|ex_4)",
-                name,
-                re.I
-            ):
-                continue
-
-            if not name.lower().endswith(
-                (".htm", ".html", ".txt")
-            ):
-                continue
-
-            target = urllib.parse.urljoin(
-                base, link
-            )
-
-            if target.startswith(SEC + "/"):
-                exhibits.append(target)
-
-        for target in list(
-            dict.fromkeys(exhibits)
-        )[:2]:
+        if not cik: raise RuntimeError('NO_CIK')
+        f=submissions(cik)['filings']['recent']; rows=[i for i,x in enumerate(f['form']) if x.removesuffix('/A') in FORMS and start<=f['filingDate'][i]<cutoff]; rows.sort(key=lambda i:f['filingDate'][i],reverse=True)
+        for i in rows[:5]:
+            base=f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{f['accessionNumber'][i].replace('-','')}/"; day=f['filingDate'][i]; form=f['form'][i]
             try:
-                docs.append(
-                    (target, plain(fetch(target)))
-                )
-            except Exception as e:
-                errors.append(
-                    {"url": target, "error": str(e)}
-                )
-
-    except Exception as e:
-        errors.append(
-            {"url": url, "error": str(e)}
-        )
-
-    return docs
-
-
-def inspect(ticker, cutoff, mapping):
-    cik = mapping.get(ticker)
-
-    result = {
-        "ticker": ticker,
-        "cutoff": cutoff,
-        "status": "UNVERIFIED",
-        "features": [],
-        "evidence": [],
-        "filings_reviewed": 0
-    }
-
-    if not cik:
-        result["status"] = "NO_CIK"
-        return result
-
-    start = (
-        datetime.fromisoformat(cutoff)
-        - timedelta(days=LOOKBACK)
-    ).date().isoformat()
-
-    try:
-        rows = [
-            x for x in filing_rows(
-                submissions(cik)
-            )
-            if start <= x["date"] < cutoff
-            and x["form"] in FORMS
-        ]
-
-        rows.sort(
-            key=lambda x: x["date"],
-            reverse=True
-        )
-
-        features = set()
-        evidence = []
-
-        for filing in rows[:MAX_FILINGS]:
-            try:
-                docs = filing_documents(
-                    cik,
-                    filing["accession"],
-                    filing["document"]
-                )
-
-                result["filings_reviewed"] += 1
-
-                for url, text in docs:
-                    for name, patterns in PATTERNS.items():
-                        for pattern in patterns:
-                            match = re.search(
-                                pattern,
-                                text,
-                                flags=re.I
-                            )
-
-                            if not match:
-                                continue
-
-                            features.add(name)
-
-                            if len(evidence) < 40:
-                                evidence.append({
-                                    "type": name,
-                                    "date": filing["date"],
-                                    "form": filing["form"],
-                                    "url": url,
-                                    "excerpt": text[
-                                        max(0, match.start()-120):
-                                        match.end()+180
-                                    ]
-                                })
-
-                            break
-
-            except Exception as e:
-                errors.append({
-                    "ticker": ticker,
-                    "error": str(e)
-                })
-
-        result["features"] = sorted(features)
-        result["evidence"] = evidence
-
-        if result["filings_reviewed"]:
-            result["status"] = "SCREENED"
-        else:
-            result["status"] = "NO_REVIEWED_FILINGS"
-
-    except Exception as e:
-        result["status"] = "ERROR"
-
-        errors.append({
-            "ticker": ticker,
-            "error": str(e)
-        })
-
+                url=base+urllib.parse.quote(f['primaryDocument'][i]); docs.append((url,day,form,fetch(url))); result['filings_reviewed']+=1
+                idx=json.loads(fetch(base+'index.json'))
+                names=[x['name'] for x in idx['directory']['item'] if re.search(r'ex(?:hibit)?[-_ ]?(?:10|4|99)',x['name'],re.I) and x['name'].endswith(('.htm','.html','.txt'))]
+                for name in names[:2]: docs.append((base+name,day,form,fetch(base+urllib.parse.quote(name))))
+            except Exception as e: complete=False; record(ticker,e)
+    except Exception as e: complete=False; record(ticker,e)
+    if not docs and KEY and requests['provider']<BUDGET and 'provider' not in BLOCK and re.fullmatch(r'[A-Z0-9.\-]+',ticker):
+        try:
+            q=f'ticker:"{ticker}" AND filedAt:[{start} TO {cutoff}}}'
+            obj=json.loads(fetch('https://api.sec-api.io',{'query':{'query_string':{'query':q}},'from':'0','size':'20','sort':[{'filedAt':{'order':'desc'}}]},True))
+            for f in obj.get('filings',[]):
+                day=str(f.get('filedAt',''))[:10]; form=f.get('formType',''); url=f.get('linkToFilingDetails',''); u=urllib.parse.urlsplit(url)
+                if f.get('ticker')!=ticker or not start<=day<cutoff or form.removesuffix('/A') not in FORMS or u.hostname!='www.sec.gov' or not u.path.startswith('/Archives/edgar/data/'): continue
+                docs.append((url,day,form,fetch('https://archive.sec-api.io/'+u.path[len('/Archives/edgar/data/'):],provider=True))); result['filings_reviewed']+=1; break
+        except Exception as e: record(ticker+' fallback',e)
+    for url,day,form,raw in docs:
+        text=plain(raw)
+        for name,pattern in PATTERNS.items():
+            match=re.search(pattern,text,re.I)
+            if match:
+                result['features'].append(name)
+                if len(result['evidence'])<40: result['evidence'].append(dict(type=name,date=day,form=form,url=url,excerpt=text[max(0,match.start()-120):match.end()+180]))
+    result['features']=sorted(set(result['features'])); result['status']='SCREENED' if complete and docs else 'PARTIAL' if docs else 'UNVERIFIED'
     return result
 
-
-def unique_sample(rows, limit):
-    seen = set()
-    output = []
-
-    for row in rows:
-        ticker = row["ticker"]
-
-        if ticker in seen:
-            continue
-
-        seen.add(ticker)
-        output.append(row)
-
-        if len(output) >= limit:
-            break
-
-    return output
-
-
-def evaluate_patterns(positive, negative):
-    pos = [
-        x for x in positive
-        if x["status"] == "SCREENED"
-    ]
-
-    neg = [
-        x for x in negative
-        if x["status"] == "SCREENED"
-    ]
-
-    pc = Counter(
-        f for x in pos for f in x["features"]
-    )
-
-    nc = Counter(
-        f for x in neg for f in x["features"]
-    )
-
-    stats = {}
-
-    for feature in PATTERNS:
-        a = pc[feature]
-        b = nc[feature]
-
-        p = (a + 1) / (len(pos) + 2)
-        n = (b + 1) / (len(neg) + 2)
-
-        stats[feature] = {
-            "surge_count": a,
-            "control_count": b,
-            "surge_reviewed": len(pos),
-            "control_reviewed": len(neg),
-            "relative_frequency": round(p/n, 3),
-            "eligible": (
-                len(pos) >= 20
-                and len(neg) >= 20
-                and a >= 5
-                and p/n >= 1.5
-            )
-        }
-
-    return stats
-
-
 def main():
-    history = json.loads(
-        Path("surge_history.json").read_text()
-    )
-
-    events = history["events"]
-
-    with open(
-        "surge_controls.jsonl",
-        encoding="utf-8"
-    ) as f:
-        controls = [
-            json.loads(line)
-            for line in f if line.strip()
-        ]
-
-    mapping = ticker_map()
-
-    events.sort(
-        key=lambda x: x["date"],
-        reverse=True
-    )
-
-    sample = unique_sample(
-        events, MAX_EVENTS
-    )
-
-    # Select controls from similar dates
-    # and previous-close price ranges.
-    by_date = defaultdict(list)
-
-    for row in controls:
-        by_date[row["date"]].append(row)
-
-    rng = random.Random(42)
-    negative_sample = []
-    used = set()
-
-    for event in sample:
-        price = event["previous_close"]
-
-        pool = [
-            x for x in by_date[event["date"]]
-            if x["ticker"] != event["ticker"]
-            and x["ticker"] not in used
-            and price / 2
-            <= x["previous_close"]
-            <= price * 2
-        ]
-
-        if pool:
-            row = rng.choice(pool)
-            negative_sample.append(row)
-            used.add(row["ticker"])
-
-        if len(negative_sample) >= MAX_CONTROLS:
-            break
-
-    positive = []
-    negative = []
-
-    for label, rows, output in [
-        ("SURGE", sample, positive),
-        ("CONTROL", negative_sample, negative)
-    ]:
-        for i, row in enumerate(rows, 1):
-            print(
-                label, i, len(rows),
-                row["ticker"], flush=True
-            )
-
-            result = inspect(
-                row["ticker"],
-                row["date"],
-                mapping
-            )
-
-            result["market"] = row
-            output.append(result)
-
-    stats = evaluate_patterns(
-        positive, negative
-    )
-
-    latest_date = max(
-        x["date"] for x in events + controls
-    )
-
-    recent_surges = {
-        x["ticker"] for x in events
-        if x["date"] >= (
-            datetime.fromisoformat(latest_date)
-            - timedelta(days=7)
-        ).date().isoformat()
-    }
-
-    pool = [
-        x for x in controls
-        if x["date"] == latest_date
-        and x["ticker"] not in recent_surges
-        and 0.10 <= x["close"] <= 5.00
-    ]
-
-    pool.sort(
-        key=lambda x: x["pre_event"][
-            "volume_ratio_5d"
-        ],
-        reverse=True
-    )
-
-    candidates = []
-
-    for i, row in enumerate(
-        pool[:MAX_CANDIDATES], 1
-    ):
-        print(
-            "CANDIDATE", i,
-            row["ticker"], flush=True
-        )
-
-        result = inspect(
-            row["ticker"],
-            TODAY,
-            mapping
-        )
-
-        matches = [
-            f for f in result["features"]
-            if stats[f]["eligible"]
-        ]
-
-        if not matches:
-            continue
-
-        score = sum(
-            min(
-                stats[f]["relative_frequency"],
-                5
-            )
-            for f in matches
-        )
-
-        result.update({
-            "price": row["close"],
-            "price_date": latest_date,
-            "matched_features": matches,
-            "match_score": round(score, 2),
-            "judgment": "MANUAL_REVIEW",
-            "trigger_date": "UNVERIFIED",
-            "required_price": "UNVERIFIED"
-        })
-
-        candidates.append(result)
-
-    candidates.sort(
-        key=lambda x: x["match_score"],
-        reverse=True
-    )
-
-    report = {
-        "generated_at": NOW.isoformat(),
-        "historical_surge_count": len(events),
-        "historical_control_count": len(controls),
-        "positive": positive,
-        "negative": negative,
-        "pattern_statistics": stats,
-        "candidate_pool": len(pool),
-        "candidate_limit": MAX_CANDIDATES,
-        "candidates": candidates,
-        "errors": errors,
-        "validation": "EXPLORATORY_ONLY"
-    }
-
-    Path("surge_dna.json").write_text(
-        json.dumps(
-            report,
-            ensure_ascii=False,
-            indent=2
-        ),
-        encoding="utf-8"
-    )
-
-    names = {
-        "BABY_SHELF": "Baby Shelf",
-        "RESET": "리셋",
-        "ATM": "ATM",
-        "DILUTION_RESTRICTION": "희석 제한",
-        "CONVERTIBLE": "전환사채",
-        "VARIABLE_PRICE": "변동 전환가",
-        "EQUITY_LINE": "SEPA/ELOC",
-        "LISTING_PRESSURE": "상장유지",
-        "REVERSE_SPLIT": "병합",
-        "CASH_PRESSURE": "자금 부족",
-        "WARRANT": "워런트",
-        "CATALYST": "이벤트"
-    }
-
-    lines = [
-        "# SURGE DNA 급등 구조 레이더",
-        "",
-        f"기준일: {TODAY}",
-        f"과거 급등 사례: {len(events)}",
-        f"급등 표본: {len(positive)}",
-        f"비급등 표본: {len(negative)}",
-        f"후보 수: {len(candidates)}",
-        f"수집 오류: {len(errors)}",
-        "",
-        "※ 탐색적 분석이며 상승 확률이 아님.",
-        "※ 계약 효력 및 실제 가격 검증 필요.",
-        "",
-        "## 급등 선행 특징"
-    ]
-
-    for name, stat in sorted(
-        stats.items(),
-        key=lambda x: x[1][
-            "relative_frequency"
-        ],
-        reverse=True
-    ):
-        lines.append(
-            f"- {names[name]}: "
-            f"급등 {stat['surge_count']}/"
-            f"{stat['surge_reviewed']}, "
-            f"비급등 {stat['control_count']}/"
-            f"{stat['control_reviewed']}, "
-            f"빈도비 {stat['relative_frequency']}배"
-        )
-
-    lines.append("")
-    lines.append("## 미급등 구조 검토 후보")
-
-    for row in candidates[:20]:
-        labels = ", ".join(
-            names[f]
-            for f in row["matched_features"]
-        )
-
-        lines.extend([
-            "",
-            f"### {row['ticker']}",
-            f"- 기준가: ${row['price']}",
-            f"- 유사 특징: {labels}",
-            f"- 구조 점수: {row['match_score']}",
-            "- 판단: 계약 원문 교차검증 필요"
-        ])
-
-        for evidence in row["evidence"]:
-            if evidence["type"] in row[
-                "matched_features"
-            ]:
-                lines.append(
-                    f"- {evidence['date']} "
-                    f"{evidence['form']}: "
-                    f"{evidence['url']}"
-                )
-                break
-
-    if not candidates:
-        lines.append(
-            "유효한 유사 구조 후보 없음."
-        )
-
-    message = "\n".join(lines)
-
-    Path("surge_dna_report.md").write_text(
-        message,
-        encoding="utf-8"
-    )
-
-    print(message, flush=True)
-
-    token = os.getenv(
-        "TELEGRAM_BOT_TOKEN", ""
-    ).strip()
-
-    chat = os.getenv(
-        "TELEGRAM_CHAT_ID", ""
-    ).strip()
-
+    events=json.loads(Path('surge_history.json').read_text())['events']; controls=[json.loads(x) for x in Path('surge_controls.jsonl').read_text().splitlines() if x.strip()]
+    bydate=defaultdict(list)
+    for x in controls: bydate[x['date']].append(x)
+    rng=random.Random(42); used=set(); seen=set(); pairs=[]
+    for e in sorted(events,key=lambda x:x['date'],reverse=True):
+        if e['ticker'] in seen: continue
+        p=e['previous_close']; pool=[x for x in bydate[e['date']] if x['ticker']!=e['ticker'] and x['ticker'] not in used and p/2<=x['previous_close']<=p*2]
+        if not pool: continue
+        c=rng.choice(pool); pairs.append((e,c)); seen.add(e['ticker']); used.add(c['ticker'])
+        if len(pairs)>=100: break
+    m=mapping(); positive=[]; negative=[]; valid=[]
+    for i,(e,c) in enumerate(pairs,1):
+        print('PAIR',i,len(pairs),e['ticker'],c['ticker'],flush=True)
+        a=inspect(e['ticker'],e['date'],m); b=inspect(c['ticker'],c['date'],m); a['market']=e; b['market']=c; positive.append(a); negative.append(b)
+        if a['status']==b['status']=='SCREENED': valid.append((a,b))
+    n=len(valid); stats={}
+    for f in PATTERNS:
+        a=sum(f in x['features'] for x,y in valid); b=sum(f in y['features'] for x,y in valid); ratio=(a+1)/(b+1) if n>=20 else None
+        stats[f]=dict(surge_count=a,control_count=b,surge_reviewed=n,control_reviewed=n,relative_frequency=ratio,eligible=bool(n>=20 and a>=5 and ratio>=1.5))
+    latest=max(x['date'] for x in events+controls); recent={x['ticker'] for x in events if x['date']>=(datetime.fromisoformat(latest)-timedelta(days=7)).date().isoformat()}
+    pool=sorted([x for x in bydate[latest] if x['ticker'] not in recent and .1<=x['close']<=5],key=lambda x:x.get('pre_event',{}).get('volume_ratio_5d') or 0,reverse=True)
+    candidates=[]; watch=[]
+    for row in pool[:200]:
+        watch.append(dict(ticker=row['ticker'],price=row['close'],price_date=latest,volume_ratio_5d=row.get('pre_event',{}).get('volume_ratio_5d'),judgment='MARKET_ONLY'))
+        if not any(s['eligible'] for s in stats.values()): continue
+        r=inspect(row['ticker'],TODAY,m); matches=[f for f in r['features'] if stats[f]['eligible']]
+        if matches and r['status']=='SCREENED':
+            r.update(price=row['close'],price_date=latest,matched_features=matches,match_score=round(sum(min(stats[f]['relative_frequency'],5) for f in matches),2),judgment='MANUAL_REVIEW',trigger_date='UNVERIFIED',required_price='UNVERIFIED'); candidates.append(r)
+    candidates.sort(key=lambda x:x['match_score'],reverse=True)
+    report=dict(generated_at=NOW.isoformat(),historical_surge_count=len(events),historical_control_count=len(controls),positive=positive,negative=negative,pattern_statistics=stats,candidate_pool=len(pool),candidate_limit=200,candidates=candidates,market_watch=watch,errors=errors,requests=dict(requests),blocked=sorted(BLOCK),validation='EXPLORATORY_ONLY')
+    Path('surge_dna.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+    lines=['# SURGE DNA 급등 구조 레이더',f'기준일 {TODAY} / 가격 기준 {latest}',f'급등 {len(events)}건 / 비교군 {len(controls)}건',f'비교 가능한 공시 표본 {n}쌍 / 오류 {len(errors)}건',f'공시 요청 {dict(requests)} / 차단 {sorted(BLOCK)}','표본 탐색 결과이며 상승 확률 아님. 계약 효력 및 가격 미검증.']
+    if n<20: lines.append('공시 표본 부족: 구조 점수 산출 금지. 후보 없음으로 해석 금지.')
+    for f,s in stats.items(): lines.append(f"- {f}: {s['surge_count']}/{n} vs {s['control_count']}/{n}, 빈도비 {s['relative_frequency']}")
+    lines.append('## 구조 검토 후보')
+    for r in candidates[:20]: lines.append(f"- {r['ticker']} ${r['price']} / {r['match_score']} / {', '.join(r['matched_features'])} / 계약 검증 필요")
+    lines.append('## 거래량 관찰 후보 (SEC 미검증, 매수 추천 아님)')
+    for r in watch[:20]: lines.append(f"- {r['ticker']} ${r['price']} / 5일 거래량비 {r['volume_ratio_5d']}")
+    message='\n'.join(lines); Path('surge_dna_report.md').write_text(message,encoding='utf-8'); print(message)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f: f.write(message+'\n')
+    token=os.getenv('TELEGRAM_BOT_TOKEN','').strip(); chat=os.getenv('TELEGRAM_CHAT_ID','').strip()
     if token and chat:
-        summary = "\n".join(
-            lines[:9]
-        )
-
-        for row in candidates[:10]:
-            summary += (
-                f"\n\n{row['ticker']} "
-                f"${row['price']}\n"
-                + ", ".join(
-                    names[f] for f in row[
-                        "matched_features"
-                    ]
-                )
-                + "\n계약 검증 필요"
-            )
-
-        payload = urllib.parse.urlencode({
-            "chat_id": chat,
-            "text": summary[:3900]
-        }).encode()
-
         try:
-            req = urllib.request.Request(
-                f"https://api.telegram.org/"
-                f"bot{token}/sendMessage",
-                data=payload
-            )
-
-            with urllib.request.urlopen(
-                req, timeout=30
-            ) as response:
-                response.read()
-
-            print("Telegram sent")
-
-        except Exception:
-            print("Telegram delivery failed")
-
-
-if __name__ == "__main__":
-    main()
+            with urllib.request.urlopen(urllib.request.Request(f'https://api.telegram.org/bot{token}/sendMessage',data=urllib.parse.urlencode({'chat_id':chat,'text':message[:3900]}).encode()),timeout=30) as r: r.read()
+        except Exception: print('Telegram delivery failed')
+if __name__=='__main__': main()
